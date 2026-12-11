@@ -2,15 +2,29 @@
 //! it over TCP, checking the exact bytes that come back.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rkv_core::{Engine, FsyncPolicy};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// Start a server on a random port with a fresh data dir. The dir is left in
+/// the temp folder (each test gets a unique one); the OS cleans it up.
 async fn start() -> SocketAddr {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "rkv-it-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (engine, _) = Engine::open(&dir, FsyncPolicy::Always).unwrap();
     // Port 0: the OS picks a free port, so tests never collide.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(rkv_server::serve(listener, rkv_server::new_db()));
+    tokio::spawn(rkv_server::serve(listener, Arc::new(engine)));
     addr
 }
 

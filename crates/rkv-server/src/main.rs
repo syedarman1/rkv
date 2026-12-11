@@ -1,5 +1,10 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use rkv_core::{Engine, FsyncPolicy};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -8,9 +13,32 @@ use tokio::net::TcpListener;
     about = "rkv: a key-value server that speaks the Redis protocol"
 )]
 struct Args {
-    /// Address to listen on. Port 6380 so it does not clash with a local Redis on 6379.
+    /// Address to listen on. Port 6380 so it does not clash with a local Redis
+    /// on 6379. Use port 0 to let the OS pick one.
     #[arg(long, default_value = "127.0.0.1:6380")]
     addr: String,
+
+    /// Directory for the write-ahead log.
+    #[arg(long, default_value = "data")]
+    data_dir: PathBuf,
+
+    /// When to fsync the WAL before acknowledging a write.
+    #[arg(long, value_enum, default_value_t = Fsync::Always)]
+    fsync: Fsync,
+
+    /// With `--fsync batch`: how long to collect writes before each fsync.
+    #[arg(long, default_value_t = 5)]
+    fsync_interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Fsync {
+    /// Every acknowledged write is on disk; concurrent writes share fsyncs.
+    Always,
+    /// Like always, but wait up to the interval to group more writes.
+    Batch,
+    /// Leave flushing to the OS: survives a process crash, not a power loss.
+    Never,
 }
 
 // `anyhow::Result` is for applications: any error converts into it with `?`,
@@ -18,17 +46,40 @@ struct Args {
 // instead, so callers can match on the variants.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
     let args = Args::parse();
+
+    let policy = match args.fsync {
+        Fsync::Always => FsyncPolicy::Always,
+        Fsync::Batch => FsyncPolicy::Batch(Duration::from_millis(args.fsync_interval_ms)),
+        Fsync::Never => FsyncPolicy::Never,
+    };
+    let (engine, stats) = Engine::open(&args.data_dir, policy)
+        .with_context(|| format!("opening data dir {}", args.data_dir.display()))?;
+    tracing::info!(
+        records = stats.records,
+        keys = stats.keys,
+        last_seq = stats.last_seq,
+        torn_bytes_discarded = stats.discarded_bytes,
+        elapsed_ms = stats.elapsed.as_secs_f64() * 1000.0,
+        ?policy,
+        "recovered"
+    );
+    let engine = Arc::new(engine);
 
     let listener = TcpListener::bind(&args.addr)
         .await
         .with_context(|| format!("binding {}", args.addr))?;
-    let db = rkv_server::new_db();
+    // One line on stdout so scripts and tests can find the port (logs go to
+    // stderr).
+    println!("rkv listening on {}", listener.local_addr()?);
 
     tokio::select! {
-        res = rkv_server::serve(listener, db) => res.context("server failed")?,
+        res = rkv_server::serve(listener, Arc::clone(&engine)) => res.context("server failed")?,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
+    engine.shutdown(); // final fsync
     Ok(())
 }

@@ -1,9 +1,7 @@
 //! Turning frames into commands, and running them against the store.
 
-use std::sync::RwLock;
-
 use bytes::Bytes;
-use rkv_core::Store;
+use rkv_core::Engine;
 
 use crate::resp::Frame;
 
@@ -93,23 +91,23 @@ impl Command {
         Ok(cmd)
     }
 
-    /// Run the command and build its reply.
+    /// Run the command against the engine and build its reply.
     ///
-    /// The store sits behind an `RwLock`: any number of readers (GET, EXISTS,
-    /// DBSIZE) at once, or one writer (SET, DEL). It is `std::sync::RwLock`,
-    /// not tokio's, because this function is synchronous: the guard can never
-    /// be held across an `.await`, and a std lock is cheaper.
+    /// Returns the reply and, for a write that changed something, its WAL
+    /// sequence number. The caller must not send the reply until
+    /// `engine.wait_durable(seq)` has succeeded: an "+OK" is a promise that
+    /// the write survives a crash.
     ///
-    /// Generic over `S: Store` so M4 can plug in other engines. The compiler
-    /// generates a copy of this function per concrete store type
-    /// (monomorphisation), so the generic costs nothing at runtime.
-    pub fn execute<S: Store>(self, db: &RwLock<S>) -> Frame {
+    /// Synchronous on purpose: the engine's locks are `std::sync` locks, and
+    /// keeping this function free of `.await` guarantees no lock is ever held
+    /// across one.
+    pub fn execute(self, engine: &Engine) -> (Frame, Option<u64>) {
         match self {
-            Command::Ping(None) => Frame::Simple(Bytes::from_static(b"PONG")),
-            Command::Ping(Some(msg)) => Frame::Bulk(msg),
-            Command::Get(key) => match read(db).get(&key) {
-                Some(value) => Frame::Bulk(value),
-                None => Frame::Null,
+            Command::Ping(None) => (Frame::Simple(Bytes::from_static(b"PONG")), None),
+            Command::Ping(Some(msg)) => (Frame::Bulk(msg), None),
+            Command::Get(key) => match engine.get(&key) {
+                Some(value) => (Frame::Bulk(value), None),
+                None => (Frame::Null, None),
             },
             Command::Set(key, value) => {
                 // Copy key and value out of the connection's read buffer.
@@ -119,36 +117,23 @@ impl Command {
                 // write is far cheaper than that memory overhead.
                 let key = Bytes::copy_from_slice(&key);
                 let value = Bytes::copy_from_slice(&value);
-                match write(db).set(key, value) {
-                    Ok(_) => Frame::ok(),
-                    Err(e) => Frame::error(format!("ERR {e}")),
+                match engine.set(key, value) {
+                    Ok(seq) => (Frame::ok(), Some(seq)),
+                    Err(e) => (Frame::error(format!("ERR {e}")), None),
                 }
             }
-            Command::Del(keys) => {
-                let mut db = write(db);
-                let n = keys.iter().filter(|k| db.del(k)).count();
-                Frame::Integer(n as i64)
-            }
+            Command::Del(keys) => match engine.del(&keys) {
+                Ok((n, seq)) => (Frame::Integer(n as i64), seq),
+                Err(e) => (Frame::error(format!("ERR {e}")), None),
+            },
             Command::Exists(keys) => {
-                let db = read(db);
                 // Like Redis, a key named twice is counted twice.
-                let n = keys.iter().filter(|k| db.contains(k)).count();
-                Frame::Integer(n as i64)
+                let n = keys.iter().filter(|k| engine.contains(k)).count();
+                (Frame::Integer(n as i64), None)
             }
-            Command::DbSize => Frame::Integer(read(db).len() as i64),
+            Command::DbSize => (Frame::Integer(engine.len() as i64), None),
         }
     }
-}
-
-/// Lock helpers. A lock is "poisoned" if a thread panicked while holding it.
-/// Nothing we do under these locks can panic partway through a change, so
-/// the data is still consistent and we keep going.
-fn read<S>(db: &RwLock<S>) -> std::sync::RwLockReadGuard<'_, S> {
-    db.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn write<S>(db: &RwLock<S>) -> std::sync::RwLockWriteGuard<'_, S> {
-    db.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn unknown_command(name: &[u8], args: &[Bytes]) -> Frame {
@@ -165,7 +150,27 @@ fn unknown_command(name: &[u8], args: &[Bytes]) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rkv_core::MemStore;
+    use rkv_core::FsyncPolicy;
+
+    struct TestDb {
+        engine: Engine,
+        dir: std::path::PathBuf,
+    }
+
+    impl TestDb {
+        fn new(name: &str) -> TestDb {
+            let dir = std::env::temp_dir().join(format!("rkv-cmd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (engine, _) = Engine::open(&dir, FsyncPolicy::Never).unwrap();
+            TestDb { engine, dir }
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 
     fn req(parts: &[&str]) -> Frame {
         Frame::Array(
@@ -176,9 +181,9 @@ mod tests {
         )
     }
 
-    fn run(db: &RwLock<MemStore>, parts: &[&str]) -> Frame {
+    fn run(db: &TestDb, parts: &[&str]) -> Frame {
         match Command::from_frame(req(parts)) {
-            Ok(cmd) => cmd.execute(db),
+            Ok(cmd) => cmd.execute(&db.engine).0,
             Err(reply) => reply,
         }
     }
@@ -189,7 +194,7 @@ mod tests {
 
     #[test]
     fn basic_commands() {
-        let db = RwLock::new(MemStore::new());
+        let db = TestDb::new("basic");
         assert_eq!(run(&db, &["PING"]), Frame::Simple("PONG".into()));
         assert_eq!(run(&db, &["ping", "hi"]), bulk("hi"));
         assert_eq!(run(&db, &["GET", "k"]), Frame::Null);
@@ -202,8 +207,23 @@ mod tests {
     }
 
     #[test]
+    fn only_changing_writes_return_a_sequence_number() {
+        let db = TestDb::new("seq");
+        let exec = |parts: &[&str]| {
+            Command::from_frame(req(parts))
+                .unwrap()
+                .execute(&db.engine)
+                .1
+        };
+        assert_eq!(exec(&["SET", "a", "1"]), Some(1));
+        assert_eq!(exec(&["GET", "a"]), None);
+        assert_eq!(exec(&["DEL", "missing"]), None);
+        assert_eq!(exec(&["DEL", "a"]), Some(2));
+    }
+
+    #[test]
     fn arity_and_syntax_errors() {
-        let db = RwLock::new(MemStore::new());
+        let db = TestDb::new("arity");
         assert_eq!(
             run(&db, &["GET"]),
             Frame::error("ERR wrong number of arguments for 'get' command")
@@ -231,11 +251,11 @@ mod tests {
 
     #[test]
     fn set_copies_out_of_the_read_buffer() {
-        let db = RwLock::new(MemStore::new());
+        let db = TestDb::new("copy");
         let big = Bytes::from(vec![b'x'; 4096]);
         let value = big.slice(0..3); // like a parsed value inside a read buffer
-        Command::Set(Bytes::from_static(b"k"), value.clone()).execute(&db);
-        let stored = db.read().unwrap().get(b"k").unwrap();
+        Command::Set(Bytes::from_static(b"k"), value.clone()).execute(&db.engine);
+        let stored = db.engine.get(b"k").unwrap();
         assert_eq!(stored, value);
         assert_ne!(stored.as_ptr(), value.as_ptr(), "value must be copied");
     }
