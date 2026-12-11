@@ -1,0 +1,5 @@
+/target
+*.wal
+*.snap
+/data
+.DS_Store
