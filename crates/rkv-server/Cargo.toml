@@ -9,8 +9,14 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+rkv-core.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
