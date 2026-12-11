@@ -185,3 +185,141 @@ this breaks: pipelined SETs from 50 connections queue on the one write lock
   protocol errors closing the connection, and 16 concurrent clients.
 - **Store, 6 unit tests** (from M0).
 - Checked by hand with `redis-cli` for every M1 command.
+
+## M2: durability with a WAL and crash recovery
+
+### Write path
+
+```
+SET k v ─► engine write lock ─► seq = next_seq ─► log record ─► apply to map ─► unlock
+                                                      │
+              always/batch: memcpy into pending buffer │  never: write() to file now
+                                                      ▼
+                       log thread: write() whole buffer ─► fsync ─► publish "durable ≤ seq"
+                                                                          │
+connection: await wait_durable(highest seq in this batch) ◄───────────────┘ then send replies
+```
+
+**Log before apply.** The map never contains a change the log doesn't, so
+replaying the log rebuilds the map exactly. A write that fails to log is
+never applied and never acknowledged.
+
+**No ack before durability.** The connection runs every request in its read
+buffer, waits once for the highest sequence number in the batch, then sends
+all replies. If durability fails, it hangs up without replying: the client
+sees an error and must treat those writes as unknown, which is the truth.
+
+**Known gap: reads can see writes that aren't durable yet.** A GET from
+another client can return a value whose fsync hasn't finished; if the power
+fails then, that value is gone even though someone read it. Redis has the same
+behaviour. Fixing it means making reads wait for the durable watermark too, at
+a latency cost. It's recorded here, not fixed.
+
+### Record format
+
+```
+file   = "RKVWAL" 0x00 0x01  record*          (8-byte magic; last byte = version)
+record = len:u32  crc:u32  body               (little-endian)
+body   = seq:u64  op:u8  key_len:u32 key  [val_len:u32 val]     op 1 = SET, 2 = DEL
+```
+
+- `key_len` and `val_len` are `u32`: keys are capped at 64 KiB and values at
+  512 MiB (Redis's protocol limit), and both fit.
+- The CRC covers the body. `len` isn't covered, but a corrupted `len` makes
+  the CRC check run over the wrong bytes and fail anyway.
+- Sequence numbers rise by exactly one per record. Recovery checks this, and
+  M5 replication streams the log by sequence number.
+- `expire_at` from the brief arrives in M3 as a new op, which the version byte
+  and op byte leave room for.
+
+### Recovery: torn tail vs. corruption
+
+A crash can only damage the **last** record (a torn write), so recovery cuts
+that off and continues. Damage anywhere else isn't a crash; it's a bad disk, a
+bug, or a hand-edited file. Truncating there would silently drop acknowledged
+writes that come after it, so rkv refuses to start and reports the byte
+offset. A bad record counts as a torn tail only if the file ends inside it,
+it fails its CRC and ends exactly at EOF, or everything after it is zero bytes
+(some filesystems extend a file with zeros before the data lands). The
+truncation is itself fsynced before new appends start.
+
+The WAL file's directory is fsynced after the file is created. Otherwise a
+crash right after creation can lose the directory entry, and the whole log
+with it.
+
+### Decision: three fsync policies, one mechanism
+
+| Policy | Ack means | Mechanism |
+|---|---|---|
+| `always` (default) | record is on disk | log thread writes + fsyncs as soon as anything is pending |
+| `batch` | record is on disk | same, but sleeps `--fsync-interval-ms` first to gather more |
+| `never` | record reached the OS | `write()` inline, no fsync |
+
+**Group commit.** `always` doesn't mean one fsync per write; it means no
+write is acknowledged before an fsync that covers it. One fsync covers every
+record that arrived while the previous fsync ran, so under load many writes
+share each fsync. That's how PostgreSQL and MySQL do it. Measured on the Mac:
+50 clients get 30× the throughput of one client at 1.4× the median latency.
+
+**`batch` turned out to be pointless here.** With clients that wait for their
+reply, group commit already batches. Sleeping before each fsync only adds
+latency, and `batch` lost to `always` on every measurement on both machines
+(RESULTS.md). It's kept to show the comparison. It would only earn its place
+if fsyncs were far more expensive, or if limiting IOPS mattered more than
+latency.
+
+### Decision: a dedicated log thread (found by measuring)
+
+The first version did the `write()` under the engine lock and only the fsync
+on a background thread. Group commit barely worked: 2,370 ops/s at 50
+clients, p99 44 ms. A probe (`rkv-bench --bin write-during-fsync`) showed why.
+On macOS, `write()` to a file stalls while another thread fsyncs it (p99 about
+3 ms instead of about 100 µs). The stalled writer held the engine lock, so
+every connection, readers included, waited on the disk. Those were tokio
+runtime threads, so the whole server stalled.
+
+The fix: for `always`/`batch`, writers only `memcpy` the encoded record into
+a shared buffer under the lock. A dedicated OS thread swaps the buffer out
+(double-buffered, no reallocation), writes it with one `write()`, fsyncs, and
+publishes the new watermark on a `tokio::sync::watch` channel. Connections
+`await` that, so no runtime thread ever blocks on disk. The result, measured
+back to back: 10,000+ ops/s with p99 7 ms, versus 2,500–3,800 ops/s with
+p99 36–42 ms. On Linux in Docker, writes didn't stall behind fsync at all,
+which is why the problem only showed up on the Mac. Benchmarking on two
+operating systems caught it.
+
+It's an OS thread, not a tokio task, because `write` and fsync are blocking
+syscalls that take milliseconds. `never` keeps writing inline: with no fsync
+running there is nothing to stall behind, and a thread hop would only add
+latency.
+
+### Decision: stop accepting writes after any WAL failure
+
+After a failed fsync, Linux may already have dropped the dirty pages and
+marked them clean, so a retry can "succeed" with the data gone (PostgreSQL's
+fsyncgate, 2018). After a failed `write()`, a partial record may be in the
+file. In both cases the engine sets a `failed` flag, every waiting connection
+is disconnected without an ack, and every later write gets an error. A
+restart replays the log from disk, which is the source of truth.
+
+### Testing
+
+- **WAL, 10 unit tests:** round-trips, cutting the log at **every byte
+  offset** (always recovers exactly the complete records), zero-filled tails,
+  torn final record vs. mid-log corruption vs. sequence gaps, on-disk
+  truncation and continued appends, a torn magic header, a foreign file.
+- **Engine, 4 tests + 2 property tests:** reopen under every policy,
+  concurrent writers under every policy, invalid keys never logged. Property
+  tests (200 cases each): replaying the WAL rebuilds exactly the in-memory
+  state, and **cutting the log at a random byte recovers a state that existed
+  at some point in the history**.
+- **Crash harness** (`crates/rkv-server/tests/crash.rs`): the real binary,
+  4 writer clients, SIGKILL at a random moment, restart, check every key
+  against the exact state after each client's last acknowledged op. 200
+  runs × 3 policies on the Mac, plus 200 on Linux: 0 acknowledged writes
+  lost. CI runs 10 cycles on every push. The harness was checked against a
+  deliberately broken WAL, and it failed on the first run.
+- **Limits of the harness:** `kill -9` tests process crashes. The kernel
+  survives, so page-cache data survives, and that's why `never` passes too.
+  Power-loss testing (a VM reset or a fault-injecting filesystem) is a
+  stretch goal.

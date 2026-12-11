@@ -5,18 +5,28 @@ protocol (RESP2), writes every change to a write-ahead log before
 acknowledging it, takes snapshots, expires keys, and streams its log to
 followers.
 
-**Status:** M1 done. In-memory server speaking RESP2 (`PING`, `GET`, `SET`, `DEL`,
-`EXISTS`, `DBSIZE`); works with `redis-cli` and `redis-benchmark`. No persistence yet (M2).
+**Status:** M2 done. Speaks RESP2 (`PING`, `GET`, `SET`, `DEL`, `EXISTS`, `DBSIZE`)
+and works with `redis-cli` and `redis-benchmark`. Every write goes to a CRC-checked
+write-ahead log and is fsynced (with group commit) before it is acknowledged.
+200 `kill -9` crash runs lose 0 acknowledged writes. Snapshots and TTL are next (M3).
 
 ## Build and test
 
 ```sh
 cargo test --workspace
-cargo run --release -p rkv-server -- --addr 127.0.0.1:6380
+cargo run --release -p rkv-server -- --addr 127.0.0.1:6380 --data-dir data --fsync always
 redis-cli -p 6380 SET hello world
 redis-cli -p 6380 GET hello
 ```
 
-Benchmark against Redis on the same machine: `scripts/bench_vs_redis.sh <label>`.
+`--fsync` is `always` (default: every ack is on disk), `batch` or `never`.
+
+Benchmarks and tests:
+
+```sh
+scripts/bench_vs_redis.sh <label>      # rkv vs Redis, same machine
+scripts/bench_fsync.sh <label>         # latency/throughput per fsync policy
+CRASH_RUNS=200 cargo test --release -p rkv-server --test crash -- --nocapture
+```
 
 Design notes are in [docs/DESIGN.md](docs/DESIGN.md), and measured numbers are in [RESULTS.md](RESULTS.md).
