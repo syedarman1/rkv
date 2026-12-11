@@ -1,0 +1,14 @@
+# CRASH_RUNS=200 CRASH_FSYNC=<policy> cargo test --release -p rkv-server --test crash -- --nocapture
+# Final M2 code, 2026-12-11. 4 writer clients; SIGKILL after a random 50-400 ms.
+
+## mac (Apple M3 Pro, macOS, APFS)
+crash test: fsync=always runs=200 acknowledged_writes=46302 lost=0 elapsed=50.8s
+crash test: fsync=batch runs=200 acknowledged_writes=21090 lost=0 elapsed=50.2s
+crash test: fsync=never runs=200 acknowledged_writes=5964351 lost=0 elapsed=48.8s
+
+## linux-docker (rust:1-bookworm, overlay fs)
+crash test: fsync=always runs=200 acknowledged_writes=458193 lost=0 elapsed=44.6s
+
+## Harness self-check (mac): a deliberately broken WAL that drops SET records
+## fails on the first run:
+run 0: client 0 lost data (acked 6373 ops, in flight: true, kill after 335ms)

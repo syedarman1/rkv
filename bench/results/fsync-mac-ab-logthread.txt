@@ -1,0 +1,10 @@
+# Back-to-back A/B: WAL write under the engine lock ("old", commit-less first
+# design, engine.rs before the log thread) vs. log thread ("new").
+# Same machine (mac), same session, fresh data dir per run, fsync=always.
+# Server: rkv-server --addr 127.0.0.1:6391 --fsync always --data-dir <fresh tmp dir>
+# Client: redis-benchmark -p 6391 -t set -n 30000 -c 50 -r 100000 --csv
+# Columns: test, rps, avg_ms, min_ms, p50_ms, p95_ms, p99_ms, max_ms
+round 1 old: "SET","3819.22","13.029","2.144","11.583","26.495","35.839","56.895"
+round 1 new: "SET","10087.42","4.553","1.776","4.439","6.351","7.031","14.639"
+round 2 old: "SET","2501.25","19.890","2.536","19.039","34.207","41.919","61.151"
+round 2 new: "SET","10060.36","4.554","1.776","4.615","6.231","7.039","13.127"

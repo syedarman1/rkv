@@ -1,0 +1,7 @@
+# cargo run --release -p rkv-bench --bin write-during-fsync /tmp
+# inside rust:1-bookworm on Docker Desktop (overlay fs), 2026-12-11.
+# (Run before the "write() + fsync, back to back" line was added to the probe.)
+file: /tmp/rkv-write-during-fsync-1134
+write() with no fsync running:   p50     11.2µs  p99     44.0µs
+write() while fsync loops:       p50      2.5µs  p99     13.0µs
+fsync: 84727 calls, mean 23.8µs

@@ -33,12 +33,15 @@ for port in $RKV_PORT $REDIS_PORT; do
   fi
 done
 
-"$BIN" --addr 127.0.0.1:$RKV_PORT >/dev/null 2>&1 &
+# rkv with --fsync never (WAL written, never fsynced) so the comparison with
+# persistence-off Redis stays like for like. Override with RKV_FSYNC.
+RKV_DATA=$(mktemp -d "${TMPDIR:-/tmp}/rkv-cmp-XXXXXX")
+"$BIN" --addr 127.0.0.1:$RKV_PORT --fsync "${RKV_FSYNC:-never}" --data-dir "$RKV_DATA" >/dev/null 2>&1 &
 RKV_PID=$!
 # Redis with persistence off: rkv has none yet in M1, so this is like for like.
 redis-server --port $REDIS_PORT --save "" --appendonly no --logfile "" >/dev/null 2>&1 &
 REDIS_PID=$!
-trap 'kill $RKV_PID $REDIS_PID 2>/dev/null || true' EXIT
+trap 'kill $RKV_PID $REDIS_PID 2>/dev/null || true; rm -rf "$RKV_DATA"' EXIT
 for port in $RKV_PORT $REDIS_PORT; do
   until redis-cli -p "$port" PING >/dev/null 2>&1; do sleep 0.1; done
 done
@@ -60,7 +63,7 @@ done
   echo "redis=$(redis-server --version)"
   echo "redis_benchmark=$(redis-benchmark --version)"
   echo "command=redis-benchmark -h 127.0.0.1 -p PORT -t set,get -n $N -c $CLIENTS -r $KEYSPACE -P PIPELINE --csv"
-  echo "pipelines=$PIPELINES runs=$RUNS"
+  echo "pipelines=$PIPELINES runs=$RUNS rkv_fsync=${RKV_FSYNC:-never}"
 } > "$ENV"
 
 echo "server,pipeline,run,test,rps,avg_ms,min_ms,p50_ms,p95_ms,p99_ms,max_ms" > "$OUT"

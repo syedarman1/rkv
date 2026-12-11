@@ -11,11 +11,21 @@ for every run is in [`bench/results/`](bench/results/).
 | `mac`          | Apple M3 Pro, 11 cores, 18 GiB RAM           | macOS, Darwin 27.2.0 arm64  | 8.12.2 (Homebrew, libc malloc)     |
 | `linux-docker` | Same Mac; Docker Desktop VM, 11 vCPU, 3.8 GiB | Linux 6.10.14-linuxkit aarch64, `rust:1-bookworm` image | 7.0.15 (Debian, jemalloc) |
 
+Storage: `mac` writes to the internal SSD (APFS, volume 90% full at the
+time); Rust's `sync_data` uses `F_FULLFSYNC` there, which flushes the drive's
+own cache. `linux-docker` writes to the container's overlay filesystem on the
+Docker VM's virtual disk. Its fsyncs average about 24 µs, which suggests
+flushes are not passed through to the physical SSD, so durability numbers
+from `linux-docker` mean durable to the VM, not the hardware.
+
 Toolchain: rustc 1.100.1, `--release`. Each machine is compared only with
 itself; the Redis versions differ between the two, so don't compare across rows
 of different machines.
 
 ## M1: in-memory server vs. Redis (2026-12-11)
+
+(Measured before the WAL existed. `scripts/bench_vs_redis.sh` now runs rkv
+with `--fsync never` to keep this comparison like for like.)
 
 **Command** (from the repo root; the script starts both servers, interleaves the runs and prints medians):
 
@@ -70,3 +80,114 @@ no persistence yet. Medians of 3 runs:
   may be part of the limit; it is the same client for both servers.
   `rkv-bench` (M4) will measure 1/8/32/128 clients with HDR histograms.
 - The Docker VM has 3.8 GiB of RAM; the dataset here is a few MB.
+
+## M2: durability (2026-12-11)
+
+### Crash test: `kill -9` loses no acknowledged writes
+
+```sh
+CRASH_RUNS=200 CRASH_FSYNC=always cargo test --release -p rkv-server --test crash -- --nocapture
+```
+
+Each run: 4 clients write SETs and DELs over overlapping keys; the server is
+SIGKILLed after a random 50–400 ms, restarted, and every key is checked
+against the exact state after each client's last acknowledged op (or one more,
+if a reply was in flight). Raw output: [`bench/results/crash-tests.txt`](bench/results/crash-tests.txt).
+
+| Machine | fsync | Runs | Acknowledged writes | Lost |
+|---|---|---:|---:|---:|
+| mac | always | 200 | 46,302 | **0** |
+| mac | batch | 200 | 21,090 | **0** |
+| mac | never | 200 | 5,964,351 | **0** |
+| linux-docker | always | 200 | 458,193 | **0** |
+
+**What this does and doesn't prove.** `never` passes too, as it should:
+`kill -9` kills the process, not the kernel, so anything already handed to
+`write()` is in the page cache and still reaches disk. This harness proves the
+WAL format, the write ordering and recovery are correct. It does **not** test
+power loss, which is the case fsync exists for; that needs a VM that can be
+hard-reset or a fault-injecting filesystem (stretch goal). The harness was
+also checked against a deliberately broken WAL that drops SET records, and it
+failed on the first run.
+
+### fsync policies: SET latency and throughput
+
+```sh
+scripts/bench_fsync.sh mac 3
+```
+
+Each policy gets a fresh data dir; `redis-benchmark -t set -c {1,50} -P 1
+-r 100000`, 3,000 requests with 1 client, 50,000 with 50; batch interval
+5 ms. Medians of 3 runs. Raw: `bench/results/fsync-*.csv`.
+
+**mac**
+
+| fsync | Clients | ops/s | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| always | 1  | 362     | 2.959 | 4.031 |
+| always | 50 | 10,905  | 4.191 | 6.911 |
+| batch  | 1  | 98      | 10.703 | 11.919 |
+| batch  | 50 | 4,710   | 9.919 | 12.159 |
+| never  | 1  | 46,875  | 0.023 | 0.031 |
+| never  | 50 | 126,263 | 0.383 | 0.791 |
+
+**linux-docker** (see the storage caveat above: fsync here is ~24 µs)
+
+| fsync | Clients | ops/s | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| always | 1  | 3,222   | 0.327 | 0.479 |
+| always | 50 | 76,570  | 0.591 | 0.903 |
+| batch  | 1  | 117     | 8.495 | 10.615 |
+| batch  | 50 | 5,696   | 8.431 | 10.735 |
+| never  | 1  | 28,302  | 0.039 | 0.055 |
+| never  | 50 | 245,098 | 0.111 | 0.343 |
+
+**Reading it:**
+- On real hardware, a durable write costs one SSD flush: 3.0 ms p50 for a
+  bare `write` + `F_FULLFSYNC` on this Mac (the probe below). With one client,
+  `always` measures 2.96 ms p50: at that floor, within run-to-run noise.
+- **Group commit** makes concurrency nearly free: 50 clients get 30× the
+  throughput of 1 at only 1.4× the median latency, because one fsync covers
+  every write that arrived while the previous one ran.
+- **`batch` lost to `always` on every measurement here.** With clients that
+  wait for each reply, adding 5 ms before each fsync only adds latency;
+  group commit already batches. `batch` would only help if fsyncs were much
+  more expensive or IOPS-limited. It's kept for the comparison; the default
+  is `always`.
+- `never` has 129× (1 client) and 11.6× (50 clients) the throughput of
+  `always` on the Mac. That is the price of surviving power loss.
+
+### The design change this benchmark caused
+
+The first version wrote each WAL record to the file while holding the engine
+lock, with only the fsync on a background thread. At 50 clients it measured
+2,370 ops/s, p99 43.9 ms (`bench/results/fsync-mac-before-logthread.csv`).
+A probe showed why:
+
+```sh
+cargo run --release -p rkv-bench --bin write-during-fsync
+```
+
+| Machine | `write()` alone, p50 / p99 | `write()` while another thread fsyncs, p50 / p99 | `write` + fsync, p50 / p99 |
+|---|---|---|---|
+| mac (3 runs; last column 1 run) | 9–40 µs / 86–135 µs | 232–964 µs / 2.8 ms | 3.0 ms / 3.9 ms |
+| linux-docker | 11.2 µs / 44.0 µs | 2.5 µs / 13.0 µs | (not measured) |
+
+On macOS, an append stalls behind a concurrent fsync of the same file. The
+writer was holding the engine lock at the time, so every other connection
+queued behind the disk. Moving all WAL file I/O for `always`/`batch` to a
+dedicated log thread (writers only memcpy into a buffer under the lock) fixed
+it. Back to back in one session (`bench/results/fsync-mac-ab-logthread.txt`,
+`-c 50 -n 30000`, two rounds):
+
+| Design | ops/s | p50 ms | p99 ms |
+|---|---:|---:|---:|
+| write under the lock (round 1 / 2) | 3,819 / 2,501 | 11.6 / 19.0 | 35.8 / 41.9 |
+| log thread (round 1 / 2)           | 10,087 / 10,060 | 4.4 / 4.6 | 7.0 / 7.0 |
+
+Single-client numbers didn't change: with one client there is nothing to
+group, and the old design was checked to do exactly one fsync per write
+(by counting them). An earlier single-client run of the
+old design read 1.7 ms p50, and re-measuring in another session gave 2.96 ms.
+That was drift in the SSD's flush time between sessions, which is why the A/B
+above was run back to back.

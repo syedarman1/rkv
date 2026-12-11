@@ -1,0 +1,5 @@
+file: /var/folders/gj/qdw0pw8s0ngbpbhcwqqf5p6w0000gn/T/rkv-write-during-fsync-96525
+write() with no fsync running:   p50      9.0µs  p99    116.8µs
+write() while fsync loops:       p50    232.0µs  p99      2.8ms
+write() + fsync, back to back:   p50      3.0ms  p99      3.9ms
+fsync calls in the loop: 19879, mean 144.2µs
