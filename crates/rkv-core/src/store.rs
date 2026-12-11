@@ -2,47 +2,48 @@
 
 use std::collections::HashMap;
 
+use bytes::Bytes;
+
 use crate::error::{Error, MAX_KEY_LEN, Result};
 
 /// What every storage backend must be able to do.
 ///
-/// A trait is like a TypeScript `interface`: it names behaviour, and any type
-/// can implement it. Later we will have more than one backend (a single lock,
-/// a sharded map, maybe an LSM tree), and the server will talk to all of them
-/// through this one trait. That is what lets M4 benchmark them side by side.
+/// The server talks to storage only through this trait, so M4 can swap in a
+/// sharded map or a single-writer store and benchmark them side by side.
+///
+/// Keys and values are `Bytes`: an immutable, reference-counted byte buffer.
+/// Cloning one bumps a counter instead of copying the data, so a GET can
+/// hand the stored value to the network layer without copying it.
 pub trait Store {
-    /// Read a value. Takes `&self` (a shared borrow) because reading changes
-    /// nothing. Returns a borrowed `&[u8]` that points into the map, so no
-    /// copy is made; the borrow checker guarantees the map is not modified
-    /// while the caller still holds that reference.
-    fn get(&self, key: &[u8]) -> Option<&[u8]>;
+    /// Read a value. Returns an owned `Bytes` (a cheap clone), not a `&[u8]`
+    /// borrowed from the map. The store lives behind a lock, and a borrow
+    /// could not outlive the lock guard; an owned handle can.
+    fn get(&self, key: &[u8]) -> Option<Bytes>;
 
-    /// Insert or overwrite. Takes `key` and `value` *by value* (`Vec<u8>`),
-    /// which means the caller moves ownership of the bytes into the store; we
-    /// never copy them. Returns the old value, which the store gives back
-    /// (moves out) to the caller.
-    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<Option<Vec<u8>>>;
+    /// Insert or overwrite. Takes `key` and `value` by value: the caller moves
+    /// ownership into the store. Returns the old value, if any.
+    fn set(&mut self, key: Bytes, value: Bytes) -> Result<Option<Bytes>>;
 
     /// Delete. Returns true if the key existed.
     fn del(&mut self, key: &[u8]) -> bool;
 
+    fn contains(&self, key: &[u8]) -> bool;
+
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
-        // A default method: implementors get it for free.
         self.len() == 0
     }
 }
 
 /// A plain `HashMap`, with no locking and no durability.
 ///
-/// It is not thread-safe on its own and does not need to be: `set` and `del`
-/// take `&mut self`, and Rust allows only one `&mut` to exist at a time, so
-/// two threads cannot mutate it at once. To share it across threads you have
-/// to wrap it, for example in `Arc<Mutex<MemStore>>` (see docs/DESIGN.md).
+/// Not thread-safe on its own and doesn't need to be: `set` and `del` take
+/// `&mut self`, and only one `&mut` can exist at a time. The server wraps it
+/// in `Arc<RwLock<MemStore>>` to share it between connections.
 #[derive(Debug, Default)]
 pub struct MemStore {
-    map: HashMap<Vec<u8>, Vec<u8>>,
+    map: HashMap<Bytes, Bytes>,
 }
 
 impl MemStore {
@@ -65,22 +66,23 @@ fn validate_key(key: &[u8]) -> Result<()> {
 }
 
 impl Store for MemStore {
-    fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        // `HashMap<Vec<u8>, _>` can be looked up with a `&[u8]` because
-        // `Vec<u8>` implements `Borrow<[u8]>`. The caller does not have to
-        // allocate a Vec just to do a lookup.
-        self.map.get(key).map(Vec::as_slice)
+    fn get(&self, key: &[u8]) -> Option<Bytes> {
+        // `Bytes: Borrow<[u8]>`, so we can look up with a plain `&[u8]`
+        // without building a `Bytes` first.
+        self.map.get(key).cloned()
     }
 
-    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        // `?` returns early with the error if validation fails. It is Rust's
-        // version of "throw", but it shows up in the type signature.
+    fn set(&mut self, key: Bytes, value: Bytes) -> Result<Option<Bytes>> {
         validate_key(&key)?;
         Ok(self.map.insert(key, value))
     }
 
     fn del(&mut self, key: &[u8]) -> bool {
         self.map.remove(key).is_some()
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        self.map.contains_key(key)
     }
 
     fn len(&self) -> usize {
@@ -92,27 +94,33 @@ impl Store for MemStore {
 mod tests {
     use super::*;
 
+    fn b(s: &'static str) -> Bytes {
+        Bytes::from_static(s.as_bytes())
+    }
+
     #[test]
     fn set_then_get() {
         let mut s = MemStore::new();
-        assert_eq!(s.set(b"k".to_vec(), b"v1".to_vec()), Ok(None));
-        assert_eq!(s.get(b"k"), Some(&b"v1"[..]));
+        assert_eq!(s.set(b("k"), b("v1")), Ok(None));
+        assert_eq!(s.get(b"k"), Some(b("v1")));
+        assert!(s.contains(b"k"));
+        assert!(!s.contains(b"nope"));
     }
 
     #[test]
     fn overwrite_returns_old_value() {
         let mut s = MemStore::new();
-        s.set(b"k".to_vec(), b"v1".to_vec()).unwrap();
-        let old = s.set(b"k".to_vec(), b"v2".to_vec()).unwrap();
-        assert_eq!(old, Some(b"v1".to_vec()));
-        assert_eq!(s.get(b"k"), Some(&b"v2"[..]));
+        s.set(b("k"), b("v1")).unwrap();
+        let old = s.set(b("k"), b("v2")).unwrap();
+        assert_eq!(old, Some(b("v1")));
+        assert_eq!(s.get(b"k"), Some(b("v2")));
         assert_eq!(s.len(), 1);
     }
 
     #[test]
     fn del_reports_whether_key_existed() {
         let mut s = MemStore::new();
-        s.set(b"k".to_vec(), b"v".to_vec()).unwrap();
+        s.set(b("k"), b("v")).unwrap();
         assert!(s.del(b"k"));
         assert!(!s.del(b"k"));
         assert!(s.is_empty());
@@ -121,14 +129,14 @@ mod tests {
     #[test]
     fn rejects_empty_key() {
         let mut s = MemStore::new();
-        assert_eq!(s.set(Vec::new(), b"v".to_vec()), Err(Error::EmptyKey));
+        assert_eq!(s.set(Bytes::new(), b("v")), Err(Error::EmptyKey));
     }
 
     #[test]
     fn rejects_oversized_key() {
         let mut s = MemStore::new();
-        let key = vec![b'x'; MAX_KEY_LEN + 1];
-        let err = s.set(key, b"v".to_vec()).unwrap_err();
+        let key = Bytes::from(vec![b'x'; MAX_KEY_LEN + 1]);
+        let err = s.set(key, b("v")).unwrap_err();
         assert_eq!(
             err,
             Error::KeyTooLarge {
@@ -139,14 +147,13 @@ mod tests {
     }
 
     #[test]
-    fn values_are_moved_not_copied() {
+    fn values_are_shared_not_copied() {
         let mut s = MemStore::new();
-        let value = vec![1u8; 1024];
+        let value = Bytes::from(vec![1u8; 1024]);
         let ptr = value.as_ptr();
-        s.set(b"k".to_vec(), value).unwrap();
-        // `value` was moved into the store. Using it here would fail to
-        // compile ("borrow of moved value"). The heap buffer is the same one,
-        // so no copy happened:
+        s.set(b("k"), value).unwrap();
+        // The value was moved in, and `get` returns a new handle to the same
+        // heap buffer: no copy on the way in or out.
         assert_eq!(s.get(b"k").unwrap().as_ptr(), ptr);
     }
 }

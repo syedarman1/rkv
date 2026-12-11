@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+bytes.workspace = true
