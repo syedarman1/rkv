@@ -85,3 +85,103 @@ same trait and benchmark them against each other.
   reading can deadlock once both sides' socket buffers fill up.
 - CI runs `fmt --check`, `clippy -D warnings`, and the tests on Ubuntu and
   macOS.
+
+## M1: in-memory server speaking RESP2
+
+### Request path
+
+```
+socket ──read_buf──► inbuf (BytesMut) ──Parser──► Frame ──Command::from_frame──► Command
+                                                                                   │ execute
+outbuf ◄──Frame::encode── reply Frame ◄────────── Arc<RwLock<MemStore>> ◄──────────┘
+   └──one write_all per batch──► socket
+```
+
+### Decision: an incremental state-machine parser
+
+TCP delivers a byte stream, so one `read` can return half a command or many
+commands. Two ways to handle that:
+
+1. **Re-parse from the start** on every read until a whole frame is there.
+   It's simple and stateless, but a big array arriving in small pieces gets
+   rescanned on every read, which is O(n²).
+2. **Keep parser state across reads** (chosen). The parser consumes complete
+   tokens (a header line or a bulk payload) as soon as they arrive. It
+   remembers which arrays are still open (a stack of `(remaining, items)`),
+   whether it is waiting for a bulk payload (`bulk_len`), and how far it has
+   already searched for `\n` (`scanned`). Every byte is looked at once, so
+   it's O(n) however the input is chunked.
+
+The parser is not recursive. Nested arrays live on an explicit stack, so
+depth is a number we check (`MAX_DEPTH = 32`), and malicious input can't
+overflow the call stack.
+
+**Limits**, so a client can't make us allocate unbounded memory: lines ≤ 64
+KiB (checked before the newline arrives), bulk strings ≤ 512 MiB (both Redis's
+defaults), depth ≤ 32, and an announced array length never pre-allocates more
+than 1024 slots. `*2147483647\r\n` costs nothing until elements actually
+arrive. On a protocol error the server sends `-ERR Protocol error: ...` and
+closes the connection, like Redis does; after malformed bytes we can't tell
+where the next command starts.
+
+**Inline commands** (`PING\r\n`) are supported at the top level, because
+`redis-benchmark`'s PING_INLINE test and `nc` use them. Quoting inside inline
+commands isn't supported; real clients always send RESP arrays.
+
+### Decision: zero-copy parsing, but copy on SET
+
+Bulk payloads come out of the parser as `Bytes` slices of the read buffer (no
+copy; a test checks the pointer). That's right for short-lived arguments.
+Storing those slices in the map would be wrong: a `Bytes` keeps its whole
+underlying allocation alive, so a 3-byte value would pin the whole multi-KB
+read buffer it arrived in, for as long as the key exists. SET therefore copies
+the key and value into their own allocations. That's one small `memcpy` per
+write in exchange for no hidden memory overhead. GET stays zero-copy: the
+reply is a clone of the stored `Bytes`, which is a reference-count increment.
+
+This is also why `Store::get` now returns an owned `Bytes` instead of
+`&[u8]`: the store sits behind a lock, and a borrowed `&[u8]` can't outlive
+the lock guard.
+
+### Decision: one `RwLock<HashMap>` to start
+
+As the brief says: start simple, measure, then change. `std::sync::RwLock`
+(not tokio's) because `Command::execute` is synchronous. The guard can't be
+held across an `.await`, so the cheaper OS-level lock is safe. Reads share the
+lock; SET and DEL take it exclusively. The first benchmarks already show where
+this breaks: pipelined SETs from 50 connections queue on the one write lock
+(see RESULTS.md). That's the input to M4.
+
+### Smaller decisions
+
+- **Reply batching.** The connection loop runs every complete request in the
+  buffer, encodes all the replies into `outbuf`, then makes one `write_all`.
+  A 16-deep pipeline costs one write syscall, not 16.
+- **`TCP_NODELAY`.** Otherwise Nagle's algorithm can hold a small reply back
+  waiting to batch it, adding latency to request/response traffic.
+- **Redis-compatible errors.** `ERR wrong number of arguments for 'get'
+  command`, `ERR unknown command ...`, so existing clients and tools behave.
+- **Known divergence: empty keys.** Redis accepts `SET "" v`; rkv rejects it
+  (`ERR key must not be empty`). This was kept from the M0 warm-up and can be
+  revisited if a client ever needs it.
+- **Command parsing with slice patterns.** `match args.as_slice() { [key, value]
+  => ... }` checks the arity and binds the arguments in one step.
+
+### Testing
+
+35 tests in total:
+- **Parser, 13 unit tests:** every type, nesting, binary-safe bulks, integer
+  edges (`i64::MIN`/`MAX`, overflow), pipelining, byte-at-a-time input, inline
+  commands, each error case, the pre-allocation cap, zero-copy.
+- **Parser, 4 property tests** (proptest, 2,000 cases each): encode→parse
+  round-trips any frame; chunking the input at random points gives the same
+  frames; random bytes never panic; valid RESP with one corrupted byte never
+  panics.
+- **Commands, 4 unit tests,** including that SET copies out of the read
+  buffer.
+- **Server, 8 integration tests over real TCP:** every command with exact
+  reply bytes, errors keep the connection open, binary values, 1,000
+  pipelined commands, a command written one byte at a time, inline commands,
+  protocol errors closing the connection, and 16 concurrent clients.
+- **Store, 6 unit tests** (from M0).
+- Checked by hand with `redis-cli` for every M1 command.
