@@ -11,3 +11,9 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 bytes.workspace = true
+crc32fast.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

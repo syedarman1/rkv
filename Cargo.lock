@@ -204,6 +204,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -413,6 +422,7 @@ version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
+ "chacha20",
  "getrandom",
  "rand_core",
 ]
@@ -447,7 +457,11 @@ name = "rkv-core"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crc32fast",
+ "proptest",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -458,6 +472,7 @@ dependencies = [
  "bytes",
  "clap",
  "proptest",
+ "rand",
  "rkv-core",
  "thiserror",
  "tokio",

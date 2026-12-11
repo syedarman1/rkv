@@ -1,10 +1,17 @@
 //! rkv-core: the storage engine.
 //!
-//! In M0 this holds only the warm-up: a `Store` trait and an in-memory
-//! implementation. M2 and M3 add the WAL, snapshots and TTL here.
+//! - `store`: the in-memory map behind the `Store` trait.
+//! - `wal`: the write-ahead log format and crash recovery.
+//! - `engine`: store + WAL, with fsync policies and durable acknowledgements.
 
+pub mod engine;
 pub mod error;
 pub mod store;
+pub mod wal;
 
+#[cfg(test)]
+mod testutil;
+
+pub use engine::{Engine, EngineError, FsyncPolicy, RecoveryStats};
 pub use error::{Error, Result};
 pub use store::{MemStore, Store};

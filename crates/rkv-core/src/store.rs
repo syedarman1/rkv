@@ -52,7 +52,9 @@ impl MemStore {
     }
 }
 
-fn validate_key(key: &[u8]) -> Result<()> {
+/// Reject keys the store won't accept. Public so the engine can check a key
+/// before it logs the write.
+pub fn validate_key(key: &[u8]) -> Result<()> {
     if key.is_empty() {
         return Err(Error::EmptyKey);
     }
