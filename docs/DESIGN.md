@@ -228,7 +228,7 @@ body   = seq:u64  op:u8  key_len:u32 key  [val_len:u32 val]     op 1 = SET, 2 = 
 - The CRC covers the body. `len` isn't covered, but a corrupted `len` makes
   the CRC check run over the wrong bytes and fail anyway.
 - Sequence numbers rise by exactly one per record. Recovery checks this, and
-  M5 replication streams the log by sequence number.
+  Replication (M5) streams the log by sequence number.
 - `expire_at` from the brief arrives in M3 as a new op, which the version byte
   and op byte leave room for.
 
@@ -394,15 +394,14 @@ and not saying so.
 - **Picking random keys.** A `HashMap` can't do that cheaply, so the store
   keeps a `Vec` of the keys that have an expiry, and each entry knows its slot.
   Removing one is O(1): swap in the last element and update its slot.
-- **Removals aren't logged.** Replaying gives the same expiry times, so the
-  same keys are expired.
+- **Removals weren't logged** in M3: replaying gives the same expiry times, so
+  the same keys are expired. Since M5 they are, for followers' sake.
 - **Expired keys aren't dropped while loading.** The snapshot may say "expires
   at 5" and a later log record "now expires at 500". Dropping the key at load
   time would lose it.
 
 **Limit:** expiry trusts the system clock. If it jumps back, a key that expired
-but wasn't freed yet, or is replayed after a restart, can reappear. M5 must
-also decide whether followers use their own clock.
+but wasn't freed yet, or is replayed after a restart, can reappear.
 
 ### Testing
 
@@ -499,3 +498,113 @@ keep going, so the copy can hold writes newer than S.
   hid the loss. That is why the first test above stops after one snapshot.
 - **Crash harness:** 1,000 more kills, none lost. It can't catch the second bug,
   because its clients never have two writes in flight; a unit test does.
+
+## M5: replication
+
+One leader takes writes. Followers (`--follower-of host:port`) keep a live
+copy, answer reads and refuse writes. There is no automatic failover: a person
+promotes a follower, following [FAILOVER.md](FAILOVER.md).
+
+### How a follower keeps up
+
+1. It connects to the leader's normal port and sends `REPLSYNC <last_seq>
+   <history>`.
+2. If its data is a prefix of the leader's and the leader still has the log
+   after `last_seq`, the leader sends records from there. Otherwise it sends a
+   snapshot first, then the records after it.
+3. From then on the leader sends each new record once it is durable, and the
+   follower reports how far its own disk has got.
+
+The follower writes the records to its own log, with the leader's numbers. So
+it recovers from a crash exactly as a leader does, and then asks for what it
+missed. If the connection drops or goes silent for 5 seconds, it reconnects.
+
+`INFO` shows roles, positions and lag on both sides.
+
+### Decision: read the log files, don't queue in memory
+
+The leader could keep a queue of recent records for each follower. Reading the
+log files back costs some I/O (normally from the OS's page cache), but a slow or
+stuck follower uses no memory on the leader, and "just connected" and "been here
+all along" are the same code.
+
+If a snapshot deletes log that a slow follower still needs, it reconnects and
+gets a full copy.
+
+### Decision: only durable records are sent
+
+Otherwise a leader could crash, forget a write that a follower already has, and
+give its number to a different write.
+
+With `--fsync never` nothing is ever known to be durable, so a power loss can do
+just that. Such a leader starts a new history every time it starts, and its
+followers take a full copy. That is wasteful after a clean restart, but safe.
+
+### Decision: histories, because numbers can lie
+
+After a failover, the old leader may hold a write 101 that nobody else ever got,
+while the new leader has its own write 101. Comparing numbers would say they
+match. So each history has a random ID, stored in the `HISTORY` file. Followers
+take over their leader's ID, a promoted follower starts a new one, and a
+follower only continues if the IDs match.
+
+The price: after a failover, every other follower takes a full copy, even if it
+could have continued. Redis avoids that by remembering the previous ID and where
+it ended. rkv doesn't, to keep the rule simple.
+
+### Decision: only the leader removes expired keys
+
+Suppose a key expires at 12:00:00 and the leader extends it at 11:59:59. If the
+follower's copy of that extension arrives late, and the follower has already
+dropped the key by its own clock, the key is gone for good. So the leader logs a
+DEL when it removes an expired key, and followers wait for it. Until then they
+hide expired keys from reads, judged by their own clocks, so the machines'
+clocks should roughly agree.
+
+### Replacing a follower's data
+
+Swapping in a snapshot takes several file operations, and a crash could come
+between any two. A `COPYING` marker file covers them: if it exists at startup,
+the follower throws everything away and starts again. A server that finds it
+refuses to start as a leader, since it would be serving half a database.
+
+### What replication does not promise
+
+- **Acknowledged writes can be lost in a failover.** The leader answers clients
+  without waiting for followers. If its machine is gone for good, so are the
+  last writes that hadn't been sent. RESULTS.md has counts.
+- **Followers can be slightly behind,** and keep answering reads with old data
+  while the leader is unreachable. `INFO` shows it (`leader_link`,
+  `lag_writes`).
+- **Two leaders are possible** if someone promotes a follower while the old
+  leader is still running. Nothing in rkv prevents it; that needs consensus
+  (Raft), which is out of scope.
+
+### Two bugs found on the way
+
+- **Followers fell behind.** At first a follower fsynced after each message, and
+  the leader sends about one message per fsync of its own. So a follower could
+  only just keep pace and never cleared a backlog. The failover test showed it:
+  144 of 3,266 acknowledged writes were missing after 30 failovers. Now one task
+  applies records as they arrive and another reports durability, so one fsync
+  covers everything that came in during the last one. The same test then
+  missed 5 of 3,375.
+- **An idle leader couldn't make a full copy** if it had been killed mid-snapshot.
+  It judged "nothing new since the last snapshot" by its log segment being
+  empty, but the crash had left an empty segment without a snapshot. Now it
+  checks that the snapshot exists.
+
+### Testing
+
+- **Engine tests** for each way to sync: continuing across segments and
+  restarts, a full copy, diverged histories, an empty leader, a half-made copy,
+  and expiry.
+- **Real processes:** a follower that was down while keys were written catches
+  up to 10,000 identical keys, once from the log and once by full copy.
+- **Random failovers:** a leader and follower under load, with kills by
+  `kill -9`. The promoted follower must hold, for every client, exactly the state
+  after some number of its writes: missing ones at the end are allowed and
+  counted, gaps and mixtures are not. Then the old leader rejoins and must end
+  up identical.
+- **Checked against broken code:** ignoring history IDs, and the idle-leader bug
+  above, each make tests fail.
