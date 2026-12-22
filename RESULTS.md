@@ -402,6 +402,17 @@ The slowest single SET during a snapshot (`never`) fell from 30.2 to 2.9 ms on
 the Mac and from 44.7 to 1.0 ms on Linux. On the Mac, p99.9 during a snapshot is
 still 1.0–2.8 ms, because the disk is busy.
 
+### Restart time, again
+
+Same measurement as in M3, medians:
+
+| What is on disk | mac | linux-docker |
+|---|---:|---:|
+| Log only, each key written once | 177 ms | 383 ms |
+| Log only, each key written 5 times | 1,145 ms | 1,620 ms |
+| Snapshot, empty log | **93 ms** | **140 ms** |
+| Snapshot + 1M more writes in the log | 519 ms | 915 ms |
+
 ### Crash test
 
 Same harness as M3, 200 runs each: mac `always`, `batch` and `never`,

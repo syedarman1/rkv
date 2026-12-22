@@ -1,6 +1,46 @@
 # rkv design notes
 
-One section per milestone: what was built, the decisions, and the tradeoffs.
+One section per milestone, in the order it was built: what was built, the
+decisions, and the tradeoffs. Later milestones replaced some early designs. The
+overview describes the code as it is now.
+
+## Overview
+
+### Where things are
+
+| Code | What it does |
+|---|---|
+| `rkv-core/src/store.rs` | one in-memory map, with expiries |
+| `rkv-core/src/wal.rs` | the log's record format and recovery |
+| `rkv-core/src/snapshot.rs` | snapshot files and the data directory |
+| `rkv-core/src/replication.rs` | reading the log back; history IDs |
+| `rkv-core/src/engine.rs` | ties those together: locks, log thread, snapshots, expiry |
+| `rkv-server/src/resp.rs`, `command.rs` | the Redis protocol, and the commands |
+| `rkv-server/src/lib.rs` | one task per connection |
+| `rkv-server/src/replication.rs` | the leader's stream and the follower's loop |
+
+### The life of a SET
+
+1. The connection's task parses every complete command it has received (M1).
+2. For each SET it locks the key's shard, one of 64. It adds a record to the log
+   buffer, updates the map, and unlocks (M4).
+3. The log thread writes everything buffered and fsyncs once (M2). Records that
+   arrive meanwhile share the next fsync.
+4. The task was waiting for that. Now it sends all its replies in one go.
+5. Tasks serving followers wake up too, and send the new records from the log
+   file (M5).
+6. When enough log has piled up, a background thread writes a snapshot and deletes
+   the log it replaces (M3, M4).
+
+### The rules everything depends on
+
+- **No reply before the write is durable,** as far as `--fsync` promises.
+- **Every change has a number,** without gaps. Recovery, snapshots and followers
+  all say "everything up to number N".
+- **Log records are absolute:** "set to this", "expires at this time". Replaying one
+  twice changes nothing.
+- **When in doubt, refuse.** Damaged files stop the server from starting, rather than
+  losing data silently.
 
 ## M0: repo setup and Rust ramp-up
 
@@ -342,6 +382,8 @@ destroy each other's data. The OS releases it even after `kill -9`.
 
 ### Taking a snapshot
 
+(M4 changed step 1: it now copies one shard at a time.)
+
 1. **Under the engine lock:** note the last write S, mark that S+1 starts a new
    log segment, and copy a handle to every key and value. No file I/O for
    `always` and `batch`: the log thread makes the switch when it reaches the
@@ -608,3 +650,43 @@ refuses to start as a leader, since it would be serving half a database.
   up identical.
 - **Checked against broken code:** ignoring history IDs, and the idle-leader bug
   above, each make tests fail.
+
+## M6: packaging
+
+### The image
+
+- **Two stages:** the Rust image builds the binary, and a plain Debian image runs it.
+- **Not root.** The server runs as its own user, and `/data` belongs to that user.
+- **`redis-cli` is included,** for the health check, and so that trying rkv needs only
+  Docker.
+
+### Stopping cleanly
+
+`docker stop` sends SIGTERM. A container's first process ignores signals it doesn't
+handle, so Docker would have waited ten seconds and then killed rkv. That loses nothing
+with `always`, but `never` relies on the final fsync at shutdown. rkv now treats
+SIGTERM like Ctrl-C.
+
+### The cluster
+
+`docker-compose.yml` starts one leader and two followers, reachable only from this
+computer, because rkv has no passwords. Failover is a second, small compose file that
+swaps the roles, so there is no script to trust: the difference between the files is
+the failover.
+
+All three run on one machine. That shows how replication works, but doesn't protect
+against losing the machine.
+
+### Testing
+
+`scripts/check_cluster.sh` builds the image and starts a separate cluster. It checks
+replication and catching up on 10,000 keys, kills the leader, fails over, checks that
+the old leader rejoins, and that everything stops cleanly. CI runs it on every push.
+
+## What I'd do next
+
+- **Wait for a follower** before acknowledging, as an option. That closes the biggest gap:
+  acknowledged writes lost in a failover.
+- **Measure across real machines.** Every number so far comes from one laptop.
+- **Automatic failover** needs consensus (Raft): servers voting on who leads, so that two
+  leaders can't both accept writes.

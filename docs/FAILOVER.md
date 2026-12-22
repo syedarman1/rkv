@@ -49,6 +49,19 @@ There is no password or encryption, so only do this on a private network.
    full copy, which **deletes any writes only it had**. To keep them for a
    closer look, copy its data directory first.
 
+## With the Docker cluster
+
+`docker-compose.failover.yml` does steps 3 to 5 for `db1` failing and `db2` taking over:
+
+```sh
+docker compose stop db1
+docker compose exec db2 redis-cli -p 6380 INFO      # wait for leader_link:down
+docker compose -f docker-compose.yml -f docker-compose.failover.yml up -d --wait
+```
+
+From then on, keep using both files. A plain `docker compose up` would make `db1` the
+leader again without checking that it has everything.
+
 ## What you can lose
 
 Writes the old leader acknowledged but hadn't sent yet. On a healthy network
