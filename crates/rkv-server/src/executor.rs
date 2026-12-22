@@ -45,7 +45,7 @@ impl Executor {
         Executor::SingleWriter { engine, queue }
     }
 
-    pub fn engine(&self) -> &Engine {
+    pub fn engine(&self) -> &Arc<Engine> {
         match self {
             Executor::Direct(engine) | Executor::SingleWriter { engine, .. } => engine,
         }

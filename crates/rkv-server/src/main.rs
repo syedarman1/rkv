@@ -6,6 +6,7 @@ use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use rkv_core::{Engine, FsyncPolicy, Options};
 use rkv_server::executor::Executor;
+use rkv_server::replication::{self, Status};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -39,6 +40,11 @@ struct Args {
     /// Number of independently locked parts the keys are split into.
     #[arg(long, default_value_t = rkv_core::DEFAULT_SHARDS)]
     shards: usize,
+
+    /// Copy everything from the leader at this address (host:port), and refuse
+    /// writes from clients. To promote a follower, restart it without this.
+    #[arg(long, value_name = "HOST:PORT")]
+    follower_of: Option<String>,
 
     /// Run every command on one thread. Only for comparing designs in
     /// benchmarks.
@@ -75,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         fsync: policy,
         snapshot_log_bytes: (args.snapshot_log_bytes > 0).then_some(args.snapshot_log_bytes),
         shards: args.shards,
+        follower: args.follower_of.is_some(),
     };
     let (engine, stats) = Engine::open(&args.data_dir, options)
         .with_context(|| format!("opening data dir {}", args.data_dir.display()))?;
@@ -102,8 +109,18 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Executor::Direct(Arc::clone(&engine))
     };
+    let status = Arc::new(match &args.follower_of {
+        Some(leader) => Status::follower_of(leader),
+        None => Status::leader(),
+    });
+    if args.follower_of.is_some() {
+        tokio::spawn(replication::follow(
+            Arc::clone(&engine),
+            Arc::clone(&status),
+        ));
+    }
     tokio::select! {
-        res = rkv_server::serve(listener, executor) => res.context("server failed")?,
+        res = rkv_server::serve(listener, executor, status) => res.context("server failed")?,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     engine.shutdown(); // final fsync

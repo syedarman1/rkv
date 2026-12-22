@@ -66,9 +66,18 @@
 //! An expired key is hidden from reads immediately, by comparing its expiry
 //! with the clock. A background thread frees the memory: ten times a second
 //! it checks 20 random keys that have an expiry, and goes again at once if
-//! more than a quarter had expired (Redis's algorithm). Removals are not
-//! logged. The log stores the absolute expiry time, so after a replay the
-//! same keys are expired.
+//! more than a quarter had expired (Redis's algorithm). It logs these removals
+//! as DELs, so followers free the same keys. Followers don't remove keys by
+//! themselves: a leader may extend a key's life just before it expires, and a
+//! follower that had already dropped the key would lose it for good.
+//!
+//! # Followers
+//!
+//! With [`Options::follower`], clients can't write. Changes come from the
+//! leader through [`Engine::replicate`], keep the leader's sequence numbers,
+//! and go into this server's own log, so a follower recovers from a crash just
+//! like a leader and then asks for what it missed. If it can't continue from
+//! there, [`Engine::install_snapshot`] replaces everything it has.
 //!
 //! # Failure
 //!
@@ -82,17 +91,20 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::thread::{self, JoinHandle};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::snapshot::{self, segment_path};
+use crate::replication::{self, LogReader, Source};
+use crate::snapshot::{self, segment_path, snapshot_path};
 use crate::store::{MemStore, Store, shard_of, validate_key};
-use crate::wal::{self, Op, Wal, WalError};
+use crate::wal::{self, Op, Record, Wal, WalError};
 
 /// The single log file used before snapshots existed (M2).
 const OLD_WAL_FILE: &str = "rkv.wal";
@@ -127,6 +139,8 @@ pub struct Options {
     pub snapshot_log_bytes: Option<u64>,
     /// Number of independently locked maps. 1 means a single lock.
     pub shards: usize,
+    /// Refuse writes from clients; only accept them from a leader.
+    pub follower: bool,
 }
 
 /// See the M4 measurements in RESULTS.md.
@@ -138,6 +152,7 @@ impl From<FsyncPolicy> for Options {
             fsync,
             snapshot_log_bytes: Some(64 << 20),
             shards: DEFAULT_SHARDS,
+            follower: false,
         }
     }
 }
@@ -148,6 +163,10 @@ pub enum EngineError {
     InvalidKey(#[from] crate::Error),
     #[error("writes are disabled after a WAL failure; restart the server")]
     Failed,
+    #[error("this server is a follower; write to its leader")]
+    ReadOnly,
+    #[error("expected write number {expected} from the leader, got {got}")]
+    OutOfOrder { expected: u64, got: u64 },
 }
 
 /// What `Engine::open` found and replayed.
@@ -173,10 +192,12 @@ pub struct SnapshotStats {
     pub elapsed: Duration,
 }
 
-/// The durability watermark the log thread publishes.
+/// What has been written to the log files, as durably as the policy promises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Durable {
     seq: u64,
+    /// How many segment switches have been made.
+    switches: u64,
     failed: bool,
 }
 
@@ -194,6 +215,8 @@ struct Log {
     /// Where to switch to a new segment: (offset in `pending`, first sequence
     /// number of the new segment).
     rotations: Vec<(usize, u64)>,
+    /// How many segment switches have been asked for since opening.
+    switches: u64,
     /// First sequence number of the current log segment.
     segment_start: u64,
     /// Bytes logged since the last snapshot.
@@ -235,6 +258,10 @@ struct Core {
     shutdown: AtomicBool,
     failed: AtomicBool,
     snapshot_wanted: AtomicBool,
+    /// Set once the snapshot thread runs, so writers can wake it.
+    snapshotter: OnceLock<Thread>,
+    /// See `replication.rs`. `None`: a follower that has never synced.
+    history: Mutex<Option<String>>,
     /// Held while taking a snapshot, so there is only ever one at a time.
     snapshotting: Mutex<()>,
     /// Locked for as long as the engine is open.
@@ -252,6 +279,14 @@ impl Engine {
         let started = Instant::now();
         std::fs::create_dir_all(dir)?;
         let dir_lock = lock_dir(dir)?;
+        if replication::is_half_copied(dir) {
+            if !options.follower {
+                return Err(WalError::HalfCopied(dir.to_path_buf()));
+            }
+            // Start empty, and get a full copy again.
+            replication::wipe(dir)?;
+            replication::end_copy(dir)?;
+        }
         let Recovery {
             stores,
             wal,
@@ -260,6 +295,9 @@ impl Engine {
             snapshot_bytes,
             mut stats,
         } = recover(dir, options.shards.max(1))?;
+
+        let persist = options.fsync != FsyncPolicy::Never;
+        let history = replication::open_history(dir, options.follower, persist)?;
 
         let (os_writer, log_thread_wal) = match options.fsync {
             FsyncPolicy::Never => {
@@ -276,6 +314,7 @@ impl Engine {
                 next_seq: stats.last_seq + 1,
                 pending: Vec::new(),
                 rotations: Vec::new(),
+                switches: 0,
                 segment_start,
                 bytes: log_bytes,
                 snapshot_at: options.snapshot_at(snapshot_bytes),
@@ -283,6 +322,7 @@ impl Engine {
             wake: Condvar::new(),
             durable: watch::Sender::new(Durable {
                 seq: stats.last_seq,
+                switches: 0,
                 failed: false,
             }),
             os_writer,
@@ -290,6 +330,8 @@ impl Engine {
             shutdown: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             snapshot_wanted: AtomicBool::new(false),
+            snapshotter: OnceLock::new(),
+            history: Mutex::new(history),
             snapshotting: Mutex::new(()),
             _dir_lock: dir_lock,
         });
@@ -304,12 +346,13 @@ impl Engine {
         let snapshot_thread = options
             .snapshot_log_bytes
             .map(|_| start("rkv-snapshot", Core::run_snapshot_thread));
-        let expiry_thread = start("rkv-expiry", Core::run_expiry_thread);
+        let expiry_thread =
+            (!options.follower).then(|| start("rkv-expiry", Core::run_expiry_thread));
         stats.elapsed = started.elapsed();
         let engine = Engine {
             log_thread: Mutex::new(log_thread),
             snapshot_thread: Mutex::new(snapshot_thread),
-            expiry_thread: Mutex::new(Some(expiry_thread)),
+            expiry_thread: Mutex::new(expiry_thread),
             core,
         };
         Ok((engine, stats))
@@ -351,14 +394,14 @@ impl Engine {
         expire_at: Option<u64>,
     ) -> Result<u64, EngineError> {
         validate_key(&key)?; // before logging: never log a write we'd reject
-        self.check_failed()?;
+        self.check_writable()?;
         let mut store = self.core.write(self.core.index(&key));
         let op = Op::Set {
             key,
             value,
             expire_at,
         };
-        let seq = self.append(&[&op]);
+        let seq = self.core.append(&[&op]);
         apply(&mut store, op).expect("key was validated above");
         Ok(seq)
     }
@@ -367,7 +410,7 @@ impl Engine {
     /// number, or `None` if there is no such key. A time that has already
     /// passed deletes the key, as in Redis.
     pub fn expire(&self, key: &Bytes, at: u64) -> Result<Option<u64>, EngineError> {
-        self.check_failed()?;
+        self.check_writable()?;
         let mut store = self.core.write(self.core.index(key));
         let now = now_ms();
         if !store.contains(key, now) {
@@ -379,7 +422,7 @@ impl Engine {
         } else {
             Op::Expire { key, at }
         };
-        let seq = self.append(&[&op]);
+        let seq = self.core.append(&[&op]);
         apply(&mut store, op).expect("key exists, so it is valid");
         Ok(Some(seq))
     }
@@ -388,7 +431,7 @@ impl Engine {
     /// anything was deleted, the last sequence number used. Only keys that
     /// exist are logged, so a DEL of missing keys writes nothing.
     pub fn del(&self, keys: &[Bytes]) -> Result<(usize, Option<u64>), EngineError> {
-        self.check_failed()?;
+        self.check_writable()?;
         // Lock every shard involved before changing anything, so other
         // clients see all the keys disappear at once. The `BTreeSet` gives
         // the shards in index order, which every thread must follow: two DELs
@@ -412,7 +455,7 @@ impl Engine {
         if ops.is_empty() {
             return Ok((0, None));
         }
-        let last = self.append(&ops.iter().collect::<Vec<_>>());
+        let last = self.core.append(&ops.iter().collect::<Vec<_>>());
         for op in &ops {
             let store = stores.get_mut(&core.index(op.key()));
             store.expect("locked above").del(op.key());
@@ -456,6 +499,151 @@ impl Engine {
         self.check_failed()
     }
 
+    pub fn is_follower(&self) -> bool {
+        self.core.options.follower
+    }
+
+    /// Number of the last write, whether or not it is durable yet.
+    pub fn last_seq(&self) -> u64 {
+        lock(&self.core.log).next_seq - 1
+    }
+
+    /// Number of the last write that is as durable as the policy promises.
+    /// Only these are sent to followers: a leader must not come back from a
+    /// crash having forgotten something its follower knows.
+    pub fn durable_seq(&self) -> u64 {
+        self.core.durable.borrow().seq
+    }
+
+    /// Wait until there are durable writes after `seq`.
+    pub async fn wait_beyond(&self, seq: u64) -> Result<(), EngineError> {
+        let mut rx = self.core.durable.subscribe();
+        match rx.wait_for(|d| d.failed || d.seq > seq).await {
+            Ok(d) if !d.failed => Ok(()),
+            _ => Err(EngineError::Failed),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.core.dir
+    }
+
+    pub fn history(&self) -> Option<String> {
+        lock(&self.core.history).clone()
+    }
+
+    /// Work out how to bring a follower up to date that has every write up to
+    /// `last_seq` of the history `history`.
+    pub fn source_for(&self, last_seq: u64, history: Option<&str>) -> std::io::Result<Source> {
+        let core = &self.core;
+        // With nothing in it, a follower fits any history.
+        let same = last_seq == 0 || history == self.history().as_deref();
+        if same
+            && last_seq <= self.durable_seq()
+            && let Some(log) = LogReader::open(&core.dir, last_seq + 1)?
+        {
+            return Ok(Source::Continue(log));
+        }
+        // A new snapshot may delete the files between finding and opening
+        // them. Then try again with the new one.
+        for _ in 0..10 {
+            let Some(&seq) = snapshot::list(&core.dir)?.snapshots.last() else {
+                if self.snapshot()?.is_none() && self.last_seq() == 0 {
+                    // An empty database still has to replace the follower's.
+                    snapshot::write(&core.dir, 0, &[], || false)?;
+                }
+                continue;
+            };
+            let Ok(snapshot) = File::open(snapshot_path(&core.dir, seq)) else {
+                continue;
+            };
+            if let Some(log) = LogReader::open(&core.dir, seq + 1)? {
+                let bytes = snapshot.metadata()?.len();
+                return Ok(Source::Full {
+                    seq,
+                    snapshot,
+                    bytes,
+                    log,
+                });
+            }
+        }
+        Err(std::io::Error::other("no snapshot to send"))
+    }
+
+    /// Follower: this data continues the leader's history `id`.
+    pub fn adopt_history(&self, id: &str) -> std::io::Result<()> {
+        replication::save_history(&self.core.dir, "follower", id)?;
+        *lock(&self.core.history) = Some(id.to_string());
+        Ok(())
+    }
+
+    /// Follower: log and apply changes from the leader, which must follow
+    /// directly after the last one we have.
+    pub fn replicate(&self, records: Vec<Record>) -> Result<(), EngineError> {
+        self.check_failed()?;
+        for Record { seq, op } in records {
+            validate_key(op.key())?;
+            let mut store = self.core.write(self.core.index(op.key()));
+            let expected = self.last_seq() + 1; // nobody else is writing
+            if seq != expected {
+                return Err(EngineError::OutOfOrder { expected, got: seq });
+            }
+            self.core.append(&[&op]);
+            apply(&mut store, op).expect("key was validated above");
+        }
+        Ok(())
+    }
+
+    /// Follower: replace everything with the leader's snapshot in the file
+    /// `path`, taken at `seq` in the history `id`.
+    ///
+    /// The old and new files can't be swapped in one step, so a marker file
+    /// covers the time in between. If we crash then, the next start sees the
+    /// marker and begins again from nothing.
+    pub fn install_snapshot(&self, path: &Path, seq: u64, id: &str) -> Result<(), WalError> {
+        let core = &self.core;
+        let _no_snapshots = lock(&core.snapshotting);
+        // Check the file before touching anything we have.
+        let (stores, bytes) = snapshot::load(path, seq, core.shards.len())?;
+        let (newest, switches) = {
+            let log = lock(&core.log);
+            (log.next_seq - 1, log.switches)
+        };
+        core.wait_logged(newest, switches)?;
+
+        let result = (|| {
+            replication::begin_copy(&core.dir)?;
+            replication::wipe(&core.dir)?;
+            std::fs::rename(path, snapshot_path(&core.dir, seq))?;
+            self.adopt_history(id)?;
+            let (switches, _old) = {
+                // All shards at once, so readers see the old data or the new.
+                let mut shards: Vec<_> = (0..core.shards.len()).map(|i| core.write(i)).collect();
+                let mut log = lock(&core.log);
+                log.next_seq = seq + 1;
+                log.segment_start = seq + 1;
+                log.bytes = 0;
+                log.snapshot_at = core.options.snapshot_at(bytes);
+                log.rotations.push((0, seq + 1));
+                log.switches += 1;
+                // The old maps are freed after the locks are released.
+                let old: Vec<_> = shards
+                    .iter_mut()
+                    .zip(stores)
+                    .map(|(shard, new)| std::mem::replace(&mut **shard, new))
+                    .collect();
+                (log.switches, old)
+            };
+            core.wake.notify_one();
+            core.wait_logged(seq, switches)?;
+            replication::end_copy(&core.dir)
+        })();
+        if result.is_err() {
+            core.fail(); // the files are in an unknown state
+        }
+        Ok(result?)
+    }
+
     /// Stop the background threads. The log thread first writes and syncs
     /// everything pending; a snapshot in progress is abandoned. Called on
     /// clean shutdown; also runs on drop.
@@ -480,33 +668,11 @@ impl Engine {
         let _ = core.sync_os_writer();
     }
 
-    /// Add changes to the log buffer and return the last sequence number used.
-    /// The caller holds the write locks of the shards involved. Only a copy in
-    /// memory: this lock is shared by all shards, so no I/O happens under it.
-    fn append(&self, ops: &[&Op]) -> u64 {
-        let core = &self.core;
-        let mut guard = lock(&core.log);
-        // A plain `&mut Log`, so the compiler can see that its fields are
-        // borrowed separately.
-        let log = &mut *guard;
-        let before = log.pending.len();
-        for op in ops {
-            op.encode(log.next_seq, &mut log.pending);
-            log.next_seq += 1;
+    fn check_writable(&self) -> Result<(), EngineError> {
+        if self.core.options.follower {
+            return Err(EngineError::ReadOnly);
         }
-        let last = log.next_seq - 1;
-        log.bytes += (log.pending.len() - before) as u64;
-        let want_snapshot = log.bytes >= log.snapshot_at;
-        drop(guard);
-        core.wake.notify_one();
-
-        if want_snapshot
-            && !core.snapshot_wanted.swap(true, Ordering::AcqRel)
-            && let Some(thread) = &*lock(&self.snapshot_thread)
-        {
-            thread.thread().unpark();
-        }
-        last
+        self.check_failed()
     }
 
     fn check_failed(&self) -> Result<(), EngineError> {
@@ -540,6 +706,34 @@ impl Core {
         lock.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Add changes to the log buffer and return the last sequence number used.
+    /// The caller holds the write locks of the shards involved. Only a copy in
+    /// memory: this lock is shared by all shards, so no I/O happens under it.
+    fn append(&self, ops: &[&Op]) -> u64 {
+        let mut guard = lock(&self.log);
+        // A plain `&mut Log`, so the compiler can see that its fields are
+        // borrowed separately.
+        let log = &mut *guard;
+        let before = log.pending.len();
+        for op in ops {
+            op.encode(log.next_seq, &mut log.pending);
+            log.next_seq += 1;
+        }
+        let last = log.next_seq - 1;
+        log.bytes += (log.pending.len() - before) as u64;
+        let want_snapshot = log.bytes >= log.snapshot_at;
+        drop(guard);
+        self.wake.notify_one();
+
+        if want_snapshot
+            && !self.snapshot_wanted.swap(true, Ordering::AcqRel)
+            && let Some(thread) = self.snapshotter.get()
+        {
+            thread.unpark();
+        }
+        last
+    }
+
     fn stopping(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
     }
@@ -547,28 +741,27 @@ impl Core {
     fn snapshot(&self) -> std::io::Result<Option<SnapshotStats>> {
         let _one_at_a_time = lock(&self.snapshotting);
         let started = Instant::now();
-        let Some(first) = self.start_segment() else {
+        let (first, switches) = self.start_segment();
+        // Not enough to look at whether the segment is empty: a crash between
+        // starting one and finishing its snapshot leaves an empty segment
+        // whose snapshot is still missing.
+        if first == 1 || snapshot_path(&self.dir, first - 1).exists() {
             return Ok(None);
-        };
+        }
 
         let mut entries = Vec::new();
         let mut longest_pause = Duration::ZERO;
         for i in 0..self.shards.len() {
             let store = self.read(i);
             let locked = Instant::now();
-            let now = now_ms();
             entries.reserve(store.len());
-            entries.extend(
-                store
-                    .iter()
-                    .filter(|(_, _, at)| at.is_none_or(|at| now < at))
-                    .map(|(k, v, at)| (k.clone(), v.clone(), at)),
-            );
+            // Expired keys too: they go when the log says so.
+            entries.extend(store.iter().map(|(k, v, at)| (k.clone(), v.clone(), at)));
             drop(store);
             longest_pause = longest_pause.max(locked.elapsed());
         }
         let newest = lock(&self.log).next_seq - 1;
-        self.wait_logged(newest)?;
+        self.wait_logged(newest, switches)?;
 
         let seq = first - 1;
         let bytes = snapshot::write(&self.dir, seq, &entries, || self.stopping())?;
@@ -584,25 +777,29 @@ impl Core {
     }
 
     /// Send every record from now on to a new log segment. Returns the first
-    /// sequence number in it, or `None` if the current one is still empty.
-    fn start_segment(&self) -> Option<u64> {
+    /// sequence number in it, and the number of the last switch. Does nothing
+    /// if the current segment is still empty.
+    fn start_segment(&self) -> (u64, u64) {
         let mut guard = lock(&self.log);
         let log = &mut *guard;
         let first = log.next_seq;
         if log.segment_start == first {
-            return None;
+            return (first, log.switches);
         }
         // Only mark the spot; whoever writes the file makes the switch.
         log.rotations.push((log.pending.len(), first));
         self.wake.notify_one();
         log.segment_start = first;
         log.bytes = 0;
-        Some(first)
+        log.switches += 1;
+        (first, log.switches)
     }
 
-    /// Block until every write up to `seq` is on disk. For the snapshot
-    /// thread; connections use the async `Engine::wait_durable`.
-    fn wait_logged(&self, seq: u64) -> std::io::Result<()> {
+    /// Block until every write up to `seq` is on disk, and segment switch
+    /// number `switches` has been made. (Without the second part, a snapshot
+    /// could delete the old segment before the new one exists, and a follower
+    /// connecting just then would find no log at all.)
+    fn wait_logged(&self, seq: u64, switches: u64) -> std::io::Result<()> {
         if self.options.fsync == FsyncPolicy::Never {
             return self.sync_os_writer();
         }
@@ -611,7 +808,7 @@ impl Core {
             if durable.failed {
                 return Err(std::io::Error::other("the log failed"));
             }
-            if durable.seq >= seq {
+            if durable.seq >= seq && durable.switches >= switches {
                 return Ok(());
             }
             // The log thread finishes its work even during a shutdown.
@@ -630,17 +827,32 @@ impl Core {
         if self.written.load(Ordering::Acquire) >= seq || self.failed.load(Ordering::Acquire) {
             return;
         }
-        let OsWriter { wal, batch } = &mut *writer;
+        self.flush(&mut writer);
+    }
+
+    fn flush(&self, writer: &mut OsWriter) {
+        let OsWriter { wal, batch } = writer;
         let (upto, rotations) = lock(&self.log).take_pending(batch);
         let result = write_batch(wal, &self.dir, batch, &rotations, false);
         batch.clear();
-        match result {
-            Ok(()) => self.written.store(upto, Ordering::Release),
-            Err(e) => {
-                error!(error = %e, "WAL write failed; disabling writes");
-                self.failed.store(true, Ordering::Release);
-            }
+        if let Err(e) = result {
+            error!(error = %e, "WAL write failed; disabling writes");
+            return self.fail();
         }
+        self.written.store(upto, Ordering::Release);
+        self.publish(upto, &rotations);
+    }
+
+    fn publish(&self, upto: u64, rotations: &[(usize, u64)]) {
+        self.durable.send_modify(|d| {
+            d.seq = upto;
+            d.switches += rotations.len() as u64;
+        });
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.durable.send_modify(|d| d.failed = true);
     }
 
     /// With `never`: write out everything logged so far, and fsync it.
@@ -648,17 +860,24 @@ impl Core {
         let Some(writer) = &self.os_writer else {
             return Ok(());
         };
-        let newest = lock(&self.log).next_seq - 1;
-        self.write_to_os(writer, newest);
+        let file = {
+            let mut writer = lock(writer);
+            if !self.failed.load(Ordering::Acquire) {
+                self.flush(&mut writer);
+            }
+            writer.wal.file()
+        };
         if self.failed.load(Ordering::Acquire) {
             return Err(std::io::Error::other("the log failed"));
         }
-        // Sync through a second handle, so writers aren't locked out.
-        let file = lock(writer).wal.file();
+        // The writer is unlocked again, so others can write meanwhile.
         file.sync_data()
     }
 
     fn run_snapshot_thread(&self) {
+        // A request made before this is not lost: the loop checks the flag
+        // before it first sleeps.
+        let _ = self.snapshotter.set(thread::current());
         while !self.stopping() {
             if !self.snapshot_wanted.swap(false, Ordering::AcqRel) {
                 // An `unpark` that came just before this makes `park` return
@@ -704,10 +923,19 @@ impl Core {
         while self.read(shard).has_ttl_keys() && started.elapsed() < EXPIRY_BUDGET {
             let mut store = self.write(shard);
             let (looked, expired) = store.sample_expired(now_ms(), EXPIRY_SAMPLE);
-            for key in &expired {
-                store.del(key);
+            let done = expired.len() * 4 <= looked;
+            if !expired.is_empty() && !self.failed.load(Ordering::Acquire) {
+                let ops: Vec<_> = expired.into_iter().map(|key| Op::Del { key }).collect();
+                let last = self.append(&ops.iter().collect::<Vec<_>>());
+                for op in &ops {
+                    store.del(op.key());
+                }
+                drop(store);
+                if let Some(writer) = &self.os_writer {
+                    self.write_to_os(writer, last);
+                }
             }
-            if expired.len() * 4 <= looked {
+            if done {
                 break;
             }
         }
@@ -748,14 +976,9 @@ impl Core {
             batch.clear();
             if let Err(e) = result {
                 error!(error = %e, "WAL write or fsync failed; disabling writes");
-                self.failed.store(true, Ordering::Release);
-                self.durable.send_modify(|d| d.failed = true);
-                return;
+                return self.fail();
             }
-            self.durable.send_replace(Durable {
-                seq: upto,
-                failed: false,
-            });
+            self.publish(upto, &rotations);
         }
     }
 }
@@ -793,7 +1016,7 @@ fn recover(dir: &Path, shards: usize) -> Result<Recovery, WalError> {
     }
     let (mut stores, mut last_seq, snapshot_bytes) = match snapshot::list(dir)?.snapshots.last() {
         Some(&seq) => {
-            let (stores, bytes) = snapshot::load(dir, seq, shards)?;
+            let (stores, bytes) = snapshot::load(&snapshot_path(dir, seq), seq, shards)?;
             // A crash may have come before these were deleted.
             snapshot::remove_obsolete(dir, seq)?;
             (stores, seq, bytes)
@@ -1123,7 +1346,7 @@ mod tests {
         let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n != "LOCK")
+            .filter(|n| n != "LOCK" && n != "HISTORY")
             .collect();
         names.sort();
         names
@@ -1392,5 +1615,221 @@ mod tests {
             let (db, stats) = Engine::open(dir.path(), policy).unwrap();
             assert_eq!((stats.records, db.len()), (400, 400), "{policy:?}");
         }
+    }
+
+    // ----- replication ----------------------------------------------------
+
+    /// Everything stored, expired or not.
+    fn contents(db: &Engine) -> BTreeMap<Bytes, (Bytes, Option<u64>)> {
+        (0..db.core.shards.len())
+            .flat_map(|i| {
+                let store = db.core.read(i);
+                let all: Vec<_> = store
+                    .iter()
+                    .map(|(k, v, at)| (k.clone(), (v.clone(), at)))
+                    .collect();
+                all
+            })
+            .collect()
+    }
+
+    fn follower(fsync: FsyncPolicy) -> Options {
+        Options {
+            follower: true,
+            ..manual(fsync)
+        }
+    }
+
+    /// Bring `to` up to date with `from`, as the server does over the network.
+    /// Returns whether it took a full copy.
+    fn sync(from: &Engine, to: &Engine) -> bool {
+        from.write_to_os(from.last_seq()).unwrap();
+        while from.durable_seq() < from.last_seq() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let source = from.source_for(to.last_seq(), to.history().as_deref());
+        let id = from.history().unwrap();
+        let (mut log, full) = match source.unwrap() {
+            Source::Continue(log) => {
+                to.adopt_history(&id).unwrap();
+                (log, false)
+            }
+            Source::Full {
+                seq,
+                mut snapshot,
+                log,
+                ..
+            } => {
+                let path = to.data_dir().join("snapshot-from-leader.tmp");
+                std::io::copy(&mut snapshot, &mut File::create(&path).unwrap()).unwrap();
+                to.install_snapshot(&path, seq, &id).unwrap();
+                (log, true)
+            }
+        };
+        while log.position() < from.durable_seq() {
+            let mut chunk = Vec::new();
+            log.next_chunk(from.durable_seq(), &mut chunk).unwrap();
+            let mut records = Vec::new();
+            let mut rest = &chunk[..];
+            while let Some((record, len)) = wal::decode_record(rest).unwrap() {
+                records.push(record);
+                rest = &rest[len..];
+            }
+            to.replicate(records).unwrap();
+        }
+        full
+    }
+
+    #[test]
+    fn follower_continues_across_segments_and_restarts() {
+        for policy in policies() {
+            let (a, z) = (TempDir::new("repl-a"), TempDir::new("repl-b"));
+            let (leader, _) = Engine::open(a.path(), manual(policy)).unwrap();
+            let (db, _) = Engine::open(z.path(), follower(policy)).unwrap();
+            leader.set(b("a"), b("1"), None).unwrap();
+            assert!(!sync(&leader, &db), "an empty follower can start at 1");
+            leader.set(b("big"), vec![7; 700_000].into(), None).unwrap();
+            leader.set(b("b"), b("2"), Some(now_ms() + 60_000)).unwrap();
+            leader.del(&[b("a")]).unwrap();
+            assert!(!sync(&leader, &db));
+            assert_eq!(contents(&db), contents(&leader));
+            assert_eq!(db.last_seq(), leader.last_seq());
+
+            assert_eq!(db.set(b("x"), b("y"), None), Err(EngineError::ReadOnly));
+            assert_eq!(db.del(&[b("b")]), Err(EngineError::ReadOnly));
+            assert_eq!(db.expire(&b("b"), 0), Err(EngineError::ReadOnly));
+
+            drop(db);
+            leader.set(b("c"), b("3"), None).unwrap();
+            let (db, _) = Engine::open(z.path(), follower(policy)).unwrap();
+            assert!(!sync(&leader, &db), "a restart needs no full copy");
+            assert_eq!(contents(&db), contents(&leader));
+        }
+    }
+
+    #[test]
+    fn follower_that_missed_deleted_log_gets_a_full_copy() {
+        for policy in policies() {
+            let (a, z) = (TempDir::new("repl-a"), TempDir::new("repl-b"));
+            let (leader, _) = Engine::open(a.path(), manual(policy)).unwrap();
+            let (db, _) = Engine::open(z.path(), follower(policy)).unwrap();
+            leader.set(b("gone"), b("1"), None).unwrap();
+            sync(&leader, &db);
+            leader.del(&[b("gone")]).unwrap();
+            leader.set(b("a"), b("1"), None).unwrap();
+            leader.snapshot().unwrap().unwrap();
+            leader.set(b("b"), b("2"), None).unwrap();
+            assert!(sync(&leader, &db));
+            assert_eq!(contents(&db), contents(&leader));
+            // The copy is on disk too, and following goes on from there.
+            drop(db);
+            let (db, stats) = Engine::open(z.path(), follower(policy)).unwrap();
+            assert_eq!((stats.snapshot_keys, stats.records), (1, 1));
+            leader.set(b("c"), b("3"), None).unwrap();
+            assert!(!sync(&leader, &db));
+            assert_eq!(contents(&db), contents(&leader));
+        }
+    }
+
+    #[test]
+    fn old_leader_with_unreplicated_writes_gets_a_full_copy() {
+        let (a, z) = (TempDir::new("repl-a"), TempDir::new("repl-b"));
+        let always = FsyncPolicy::Always;
+        let (old, _) = Engine::open(a.path(), manual(always)).unwrap();
+        let (new, _) = Engine::open(z.path(), follower(always)).unwrap();
+        old.set(b("a"), b("1"), None).unwrap();
+        sync(&old, &new);
+        old.set(b("a"), b("never replicated"), None).unwrap();
+        drop((old, new));
+
+        // Failover. The new leader reuses sequence number 2.
+        let (new, _) = Engine::open(z.path(), manual(always)).unwrap();
+        assert_eq!(new.set(b("b"), b("2"), None).unwrap(), 2);
+        let (old, _) = Engine::open(a.path(), follower(always)).unwrap();
+        assert_eq!(old.last_seq(), new.last_seq(), "numbers alone look fine");
+        assert!(sync(&new, &old));
+        assert_eq!(contents(&old), contents(&new));
+        assert_eq!(old.get(b"a"), Some(b("1")));
+    }
+
+    #[test]
+    fn an_empty_leader_empties_its_follower() {
+        let (a, z) = (TempDir::new("repl-a"), TempDir::new("repl-b"));
+        let always = FsyncPolicy::Always;
+        let (old, _) = Engine::open(a.path(), manual(always)).unwrap();
+        old.set(b("a"), b("1"), None).unwrap();
+        drop(old);
+        let (old, _) = Engine::open(a.path(), follower(always)).unwrap();
+        let (new, _) = Engine::open(z.path(), manual(always)).unwrap();
+        assert!(sync(&new, &old));
+        assert!(old.is_empty());
+        new.set(b("b"), b("2"), None).unwrap();
+        assert!(!sync(&new, &old));
+        assert_eq!(contents(&old), contents(&new));
+    }
+
+    /// Killed after starting a segment but before finishing the snapshot, and
+    /// idle ever since: there must still be a way to make a full copy.
+    #[test]
+    fn full_copy_after_an_interrupted_snapshot() {
+        let (a, z) = (TempDir::new("repl-a"), TempDir::new("repl-b"));
+        let always = FsyncPolicy::Always;
+        let (leader, _) = Engine::open(a.path(), manual(always)).unwrap();
+        leader.set(b("a"), b("1"), None).unwrap();
+        leader.core.start_segment();
+        drop(leader);
+        let (leader, _) = Engine::open(a.path(), manual(always)).unwrap();
+        let (other, _) = Engine::open(z.path(), manual(always)).unwrap();
+        other.set(b("x"), b("1"), None).unwrap();
+        drop(other);
+        let (db, _) = Engine::open(z.path(), follower(always)).unwrap();
+        assert!(sync(&leader, &db));
+        assert_eq!(contents(&db), contents(&leader));
+    }
+
+    #[test]
+    fn a_half_made_copy_starts_over_and_cannot_lead() {
+        let dir = TempDir::new("repl-half");
+        let always = FsyncPolicy::Always;
+        let (db, _) = Engine::open(dir.path(), manual(always)).unwrap();
+        db.set(b("a"), b("1"), None).unwrap();
+        drop(db);
+        crate::replication::begin_copy(dir.path()).unwrap();
+        assert!(matches!(
+            Engine::open(dir.path(), manual(always)),
+            Err(WalError::HalfCopied(_))
+        ));
+        let (db, _) = Engine::open(dir.path(), follower(always)).unwrap();
+        assert_eq!((db.len(), db.last_seq(), db.history()), (0, 0, None));
+    }
+
+    /// Only the leader removes expired keys, and followers hear about it.
+    #[test]
+    fn expiry_is_replicated() {
+        let (a, z) = (TempDir::new("repl-a"), TempDir::new("repl-b"));
+        let never = FsyncPolicy::Never;
+        let (leader, _) = Engine::open(a.path(), manual(never)).unwrap();
+        let (db, _) = Engine::open(z.path(), follower(never)).unwrap();
+        leader.set(b("k"), b("v"), Some(now_ms() + 50)).unwrap();
+        sync(&leader, &db);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(leader.is_empty());
+        assert_eq!((db.get(b"k"), db.len()), (None, 1), "hidden, not removed");
+        sync(&leader, &db);
+        assert!(db.is_empty());
+    }
+
+    #[test]
+    fn replicate_refuses_gaps() {
+        let dir = TempDir::new("repl-gap");
+        let (db, _) = Engine::open(dir.path(), follower(FsyncPolicy::Never)).unwrap();
+        let op = Op::Del { key: b("a") };
+        assert_eq!(
+            db.replicate(vec![Record { seq: 2, op }]),
+            Err(EngineError::OutOfOrder {
+                expected: 1,
+                got: 2
+            })
+        );
     }
 }

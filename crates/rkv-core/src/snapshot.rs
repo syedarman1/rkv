@@ -5,6 +5,7 @@
 //! wal-<N>.log         a log segment whose first record is write number N
 //! *.tmp               a snapshot still being written
 //! LOCK                held by the running process
+//! HISTORY, COPYING    see `replication.rs`
 //! ```
 //!
 //! # Taking a snapshot
@@ -168,21 +169,20 @@ fn write_tmp(
     Ok(size + 4)
 }
 
-/// Load the snapshot at `seq` into `shards` stores. Returns them and the
+/// Load the snapshot file `path`, taken at `seq`, into `shards` stores. Returns them and the
 /// file's size.
 ///
 /// Any damage is an error. The log it replaced is gone, so there is nothing
 /// to fall back to, and starting with part of the data would hide the loss.
-pub fn load(dir: &Path, seq: u64, shards: usize) -> Result<(Vec<MemStore>, u64), WalError> {
-    let path = snapshot_path(dir, seq);
-    let data = fs::read(&path)?;
+pub fn load(path: &Path, seq: u64, shards: usize) -> Result<(Vec<MemStore>, u64), WalError> {
+    let data = fs::read(path)?;
     let corrupt = |offset: usize, reason| WalError::Corrupt {
-        file: path.clone(),
+        file: path.to_path_buf(),
         offset: offset as u64,
         reason,
     };
     if !data.starts_with(MAGIC) {
-        return Err(WalError::BadHeader(path));
+        return Err(WalError::BadHeader(path.to_path_buf()));
     }
     let Some((body, crc)) = data.split_last_chunk::<4>() else {
         return Err(corrupt(0, "file is too short"));
@@ -239,7 +239,7 @@ mod tests {
     fn round_trip() {
         let dir = TempDir::new("snap");
         let size = write(dir.path(), 7, &entries(), || false).unwrap();
-        let (stores, loaded) = load(dir.path(), 7, 4).unwrap();
+        let (stores, loaded) = load(&snapshot_path(dir.path(), 7), 7, 4).unwrap();
         assert_eq!(size, loaded);
         assert_eq!(stores.iter().map(|s| s.len()).sum::<usize>(), 100);
         for (k, v, ttl) in entries() {
@@ -260,9 +260,15 @@ mod tests {
             let mut bad = good.clone();
             bad[i] ^= 1;
             fs::write(&path, &bad).unwrap();
-            assert!(load(dir.path(), 7, 1).is_err(), "flip at {i}");
+            assert!(
+                load(&snapshot_path(dir.path(), 7), 7, 1).is_err(),
+                "flip at {i}"
+            );
             fs::write(&path, &good[..i]).unwrap();
-            assert!(load(dir.path(), 7, 1).is_err(), "cut at {i}");
+            assert!(
+                load(&snapshot_path(dir.path(), 7), 7, 1).is_err(),
+                "cut at {i}"
+            );
         }
     }
 

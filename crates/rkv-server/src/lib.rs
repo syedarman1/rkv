@@ -6,7 +6,10 @@
 
 pub mod command;
 pub mod executor;
+pub mod replication;
 pub mod resp;
+
+use std::sync::Arc;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,6 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::command::Command;
 use crate::executor::Executor;
+use crate::replication::Status;
 use crate::resp::{Frame, Parser};
 
 /// Read buffer size per connection. Large enough for a deep pipeline of small
@@ -26,7 +30,11 @@ const READ_BUF: usize = 16 * 1024;
 /// Each task gets its own clone of the executor, which holds an `Arc<Engine>`:
 /// shared ownership of one engine, which is freed when the last connection
 /// and `main` let go of it.
-pub async fn serve(listener: TcpListener, executor: Executor) -> std::io::Result<()> {
+pub async fn serve(
+    listener: TcpListener,
+    executor: Executor,
+    status: Arc<Status>,
+) -> std::io::Result<()> {
     info!(addr = %listener.local_addr()?, "listening");
     loop {
         let (socket, peer) = listener.accept().await?;
@@ -34,10 +42,11 @@ pub async fn serve(listener: TcpListener, executor: Executor) -> std::io::Result
         // of letting Nagle's algorithm hold it back to batch with later ones.
         socket.set_nodelay(true)?;
         let executor = executor.clone();
+        let status = Arc::clone(&status);
         tokio::spawn(async move {
             debug!(%peer, "connected");
-            if let Err(e) = handle(socket, &executor).await {
-                warn!(%peer, error = %e, "connection error");
+            if let Err(e) = handle(socket, &executor, &status).await {
+                warn!(%peer, error = format!("{e:#}"), "connection closed");
             }
             debug!(%peer, "disconnected");
         });
@@ -50,7 +59,7 @@ pub async fn serve(listener: TcpListener, executor: Executor) -> std::io::Result
 /// for all of that batch's writes to be durable, send all the replies with
 /// one `write_all`, then read more. A client pipelining 16 SETs gets one
 /// durability wait and one write syscall, not 16 of each.
-async fn handle(mut socket: TcpStream, executor: &Executor) -> std::io::Result<()> {
+async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> anyhow::Result<()> {
     let mut inbuf = BytesMut::with_capacity(READ_BUF);
     let mut outbuf = BytesMut::with_capacity(READ_BUF);
     let mut parser = Parser::new();
@@ -60,13 +69,25 @@ async fn handle(mut socket: TcpStream, executor: &Executor) -> std::io::Result<(
         let mut protocol_error = None;
         loop {
             match parser.parse(&mut inbuf) {
-                Ok(Some(frame)) => batch.push(Command::from_frame(frame)),
+                Ok(Some(frame)) => batch.push(match Command::from_frame(frame) {
+                    // Answered here, because the engine doesn't know about
+                    // connections.
+                    Ok(Command::Info) => Err(Frame::Bulk(status.info(executor.engine()).into())),
+                    other => other,
+                }),
                 Ok(None) => break,
                 Err(e) => {
                     protocol_error = Some(e);
                     break;
                 }
             }
+        }
+        if let [Ok(Command::ReplSync { last_seq, history })] = &batch[..]
+            && !executor.engine().is_follower()
+        {
+            let engine = Arc::clone(executor.engine());
+            let (seq, history) = (*last_seq, history.clone());
+            return replication::serve_follower(socket, engine, status, seq, history).await;
         }
         let mut last_seq = None;
         if !batch.is_empty() {

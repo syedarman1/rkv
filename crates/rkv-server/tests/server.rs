@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rkv_core::{Engine, FsyncPolicy};
 use rkv_server::executor::Executor;
+use rkv_server::replication::Status;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,6 +29,7 @@ async fn start() -> SocketAddr {
     tokio::spawn(rkv_server::serve(
         listener,
         Executor::Direct(Arc::new(engine)),
+        Arc::new(Status::leader()),
     ));
     addr
 }

@@ -101,6 +101,11 @@ pub enum WalError {
     },
     #[error("{0} is in use by another rkv process")]
     Locked(PathBuf),
+    #[error(
+        "{0} was in the middle of copying its leader's data, so it can't lead. \
+         Start it with --follower-of to finish, or promote another follower"
+    )]
+    HalfCopied(PathBuf),
 }
 
 impl Record {
@@ -160,6 +165,39 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     let len = u32::try_from(b.len()).expect("key/value length fits in u32");
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(b);
+}
+
+/// Total length of the record at the start of `data`, header included. `None`
+/// if the header isn't complete.
+pub(crate) fn frame_len(data: &[u8]) -> Option<usize> {
+    let len = data.first_chunk::<4>()?;
+    Some(HEADER_LEN + u32::from_le_bytes(*len) as usize)
+}
+
+/// Sequence number of the record at the start of `data`.
+pub(crate) fn frame_seq(data: &[u8]) -> Option<u64> {
+    take_u64(&mut data.get(HEADER_LEN..)?)
+}
+
+/// Decode one record from a stream. `Ok(None)`: more bytes are needed.
+/// Otherwise the record and its length. A stream has no torn tail, so any
+/// damage is an error.
+pub fn decode_record(data: &[u8]) -> Result<Option<(Record, usize)>, &'static str> {
+    let Some(end) = frame_len(data) else {
+        return Ok(None);
+    };
+    if !(MIN_BODY_LEN..=MAX_BODY_LEN).contains(&(end - HEADER_LEN)) {
+        return Err("impossible record length");
+    }
+    if data.len() < end {
+        return Ok(None);
+    }
+    let body = &data[HEADER_LEN..end];
+    if crc32fast::hash(body).to_le_bytes() != data[4..HEADER_LEN] {
+        return Err("checksum mismatch");
+    }
+    let record = decode_body(body).ok_or("unreadable record")?;
+    Ok(Some((record, end)))
 }
 
 /// Decode a body whose checksum already matched. `None` means the bytes are

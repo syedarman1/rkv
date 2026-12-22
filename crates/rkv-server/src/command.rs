@@ -1,7 +1,7 @@
 //! Turning frames into commands, and running them against the store.
 
 use bytes::Bytes;
-use rkv_core::{Engine, now_ms};
+use rkv_core::{Engine, EngineError, now_ms};
 
 use crate::resp::{Frame, parse_int};
 
@@ -17,6 +17,13 @@ pub enum Command {
     Del(Vec<Bytes>),
     Exists(Vec<Bytes>),
     DbSize,
+    Info,
+    /// A follower asking for every write after `last_seq`. See
+    /// `replication.rs`; handled by the connection, not by `execute`.
+    ReplSync {
+        last_seq: u64,
+        history: Option<String>,
+    },
 }
 
 impl Command {
@@ -118,6 +125,18 @@ impl Command {
                 return Err(arity_err());
             }
             Command::DbSize
+        } else if is("INFO") {
+            // There is only one section, so a section name changes nothing.
+            Command::Info
+        } else if is("REPLSYNC") {
+            let [seq, history] = args.as_slice() else {
+                return Err(arity_err());
+            };
+            let history = String::from_utf8_lossy(history).into_owned();
+            Command::ReplSync {
+                last_seq: u64::try_from(int(seq)?).map_err(|_| Frame::error("ERR bad sequence"))?,
+                history: (history != "-").then_some(history),
+            }
         } else {
             return Err(unknown_command(&name, &args));
         };
@@ -152,7 +171,7 @@ impl Command {
                 let value = Bytes::copy_from_slice(&value);
                 match engine.set(key, value, secs.and_then(expire_at)) {
                     Ok(seq) => (Frame::ok(), Some(seq)),
-                    Err(e) => (Frame::error(format!("ERR {e}")), None),
+                    Err(e) => (engine_error(&e), None),
                 }
             }
             Command::Expire(key, secs) => {
@@ -162,7 +181,7 @@ impl Command {
                 };
                 match engine.expire(&key, at) {
                     Ok(seq) => (Frame::Integer(seq.is_some().into()), seq),
-                    Err(e) => (Frame::error(format!("ERR {e}")), None),
+                    Err(e) => (engine_error(&e), None),
                 }
             }
             Command::Ttl(key) => {
@@ -176,7 +195,7 @@ impl Command {
             }
             Command::Del(keys) => match engine.del(&keys) {
                 Ok((n, seq)) => (Frame::Integer(n as i64), seq),
-                Err(e) => (Frame::error(format!("ERR {e}")), None),
+                Err(e) => (engine_error(&e), None),
             },
             Command::Exists(keys) => {
                 // Like Redis, a key named twice is counted twice.
@@ -184,7 +203,27 @@ impl Command {
                 (Frame::Integer(n as i64), None)
             }
             Command::DbSize => (Frame::Integer(engine.len() as i64), None),
+            Command::Info => (Frame::error("ERR INFO is not available here"), None),
+            Command::ReplSync { .. } if engine.is_follower() => (
+                Frame::error("ERR this server is a follower; follow its leader instead"),
+                None,
+            ),
+            Command::ReplSync { .. } => (
+                Frame::error("ERR REPLSYNC must be the only command in flight"),
+                None,
+            ),
         }
+    }
+}
+
+/// Client libraries look for Redis's READONLY code to find out that they are
+/// talking to a follower.
+fn engine_error(e: &EngineError) -> Frame {
+    match e {
+        EngineError::ReadOnly => {
+            Frame::error("READONLY You can't write against a read only replica.")
+        }
+        _ => Frame::error(format!("ERR {e}")),
     }
 }
 

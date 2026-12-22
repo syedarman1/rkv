@@ -1,0 +1,413 @@
+//! Leader/follower replication over the normal client port.
+//!
+//! # Protocol
+//!
+//! A follower connects and sends an ordinary RESP command:
+//!
+//! ```text
+//! REPLSYNC <last_seq> <history>        ("-" if it has no history yet)
+//! ```
+//!
+//! The leader answers with one line, and the connection stops being RESP:
+//!
+//! ```text
+//! +CONTINUE <history>                  you have a prefix of my data
+//! +FULLSYNC <history> <seq> <bytes>    then a snapshot file of that many bytes
+//! ```
+//!
+//! After that the leader sends messages, and the follower keeps reporting the
+//! number of the last write it has made durable:
+//!
+//! ```text
+//! message = leader_seq:u64 len:u32 records      (little-endian)
+//! ack     = seq:u64
+//! ```
+//!
+//! `records` are log records exactly as in the leader's log file, checksums
+//! included. A message with no records is a heartbeat: it is how a follower
+//! notices a dead leader, and learns the leader's position.
+//!
+//! Replication is asynchronous: a leader answers its clients without waiting
+//! for followers. If its machine is lost for good, so are the writes that had
+//! not reached a follower yet.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail, ensure};
+use rkv_core::Engine;
+use rkv_core::replication::Source;
+use rkv_core::wal::decode_record;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tracing::{info, warn};
+
+const HEARTBEAT: Duration = Duration::from_secs(1);
+/// A follower that hears nothing for this long reconnects.
+const LEADER_SILENT: Duration = Duration::from_secs(5);
+/// The first answer takes longer: the leader may have to write a snapshot.
+const FIRST_ANSWER: Duration = Duration::from_secs(120);
+/// Bytes a follower takes in before it waits for its disk.
+const MAX_UNSYNCED: usize = 8 << 20;
+const RETRY: Duration = Duration::from_millis(250);
+
+/// What `INFO` reports.
+#[derive(Default)]
+pub struct Status {
+    /// This server's leader, if it is a follower.
+    leader: Option<String>,
+    link: Mutex<Link>,
+    followers: Mutex<BTreeMap<u64, Follower>>,
+    next_id: AtomicU64,
+}
+
+/// A follower's connection to its leader.
+#[derive(Default)]
+struct Link {
+    up: bool,
+    leader_seq: u64,
+    full_copies: u64,
+}
+
+struct Follower {
+    addr: SocketAddr,
+    acked: u64,
+    last_ack: Instant,
+}
+
+impl Status {
+    pub fn leader() -> Status {
+        Status::default()
+    }
+
+    pub fn follower_of(leader: &str) -> Status {
+        Status {
+            leader: Some(leader.to_string()),
+            ..Status::default()
+        }
+    }
+
+    pub fn info(&self, engine: &Engine) -> String {
+        let last = engine.last_seq();
+        let mut out = String::from("# Replication\r\n");
+        let role = if self.leader.is_some() {
+            "follower"
+        } else {
+            "leader"
+        };
+        let history = engine.history().unwrap_or_else(|| "none".into());
+        let _ = write!(
+            out,
+            "role:{role}\r\nhistory:{history}\r\nlast_seq:{last}\r\ndurable_seq:{}\r\n",
+            engine.durable_seq()
+        );
+        if let Some(leader) = &self.leader {
+            let link = lock(&self.link);
+            let _ = write!(
+                out,
+                "leader:{leader}\r\nleader_link:{}\r\nleader_seq:{}\r\nlag_writes:{}\r\nfull_copies:{}\r\n",
+                if link.up { "up" } else { "down" },
+                link.leader_seq,
+                link.leader_seq.saturating_sub(last),
+                link.full_copies,
+            );
+        } else {
+            let followers = lock(&self.followers);
+            let _ = write!(out, "followers:{}\r\n", followers.len());
+            for (i, f) in followers.values().enumerate() {
+                let _ = write!(
+                    out,
+                    "follower{i}:addr={},acked_seq={},lag_writes={},last_ack_ms={}\r\n",
+                    f.addr,
+                    f.acked,
+                    last.saturating_sub(f.acked),
+                    f.last_ack.elapsed().as_millis(),
+                );
+            }
+        }
+        out
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run file I/O off the async threads, so it can't stall other connections.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(f).await?
+}
+
+// ----- leader -------------------------------------------------------------
+
+/// Leader: send one follower everything it is missing, then every new write,
+/// until it disconnects.
+pub async fn serve_follower(
+    socket: TcpStream,
+    engine: Arc<Engine>,
+    status: &Status,
+    last_seq: u64,
+    history: Option<String>,
+) -> anyhow::Result<()> {
+    let addr = socket.peer_addr()?;
+    let (mut rd, mut wr) = socket.into_split();
+    let db = Arc::clone(&engine);
+    let source = blocking(move || Ok(db.source_for(last_seq, history.as_deref())?)).await?;
+    let own_history = engine.history().context("a leader has a history")?;
+    let mut log = match source {
+        Source::Continue(log) => {
+            info!(%addr, last_seq, "follower continues");
+            wr.write_all(format!("+CONTINUE {own_history}\r\n").as_bytes())
+                .await?;
+            log
+        }
+        Source::Full {
+            seq,
+            mut snapshot,
+            bytes,
+            log,
+        } => {
+            info!(%addr, seq, bytes, "follower gets a full copy");
+            wr.write_all(format!("+FULLSYNC {own_history} {seq} {bytes}\r\n").as_bytes())
+                .await?;
+            loop {
+                let (file, chunk) = blocking(move || {
+                    let mut chunk = Vec::with_capacity(256 * 1024);
+                    (&mut snapshot).take(256 * 1024).read_to_end(&mut chunk)?;
+                    Ok((snapshot, chunk))
+                })
+                .await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                snapshot = file;
+                wr.write_all(&chunk).await?;
+            }
+            log
+        }
+    };
+
+    let id = status.next_id.fetch_add(1, Ordering::Relaxed);
+    lock(&status.followers).insert(
+        id,
+        Follower {
+            addr,
+            acked: 0,
+            last_ack: Instant::now(),
+        },
+    );
+    let send = async {
+        loop {
+            let durable = engine.durable_seq();
+            let mut message = vec![0; 12]; // room for the header
+            if log.position() < durable {
+                (log, message) = blocking(move || {
+                    log.next_chunk(durable, &mut message)?;
+                    Ok((log, message))
+                })
+                .await?;
+            } else if let Ok(woken) = timeout(HEARTBEAT, engine.wait_beyond(durable)).await {
+                woken?;
+                continue;
+            }
+            let len = u32::try_from(message.len() - 12)?;
+            message[..8].copy_from_slice(&durable.to_le_bytes());
+            message[8..12].copy_from_slice(&len.to_le_bytes());
+            wr.write_all(&message).await?;
+        }
+    };
+    let receive_acks = async {
+        loop {
+            let seq = rd.read_u64_le().await?;
+            if let Some(f) = lock(&status.followers).get_mut(&id) {
+                f.acked = seq;
+                f.last_ack = Instant::now();
+            }
+        }
+    };
+    // Whichever fails first ends both.
+    let result: anyhow::Result<()> = tokio::select! {
+        r = send => r,
+        r = receive_acks => r,
+    };
+    lock(&status.followers).remove(&id);
+    result
+}
+
+// ----- follower -----------------------------------------------------------
+
+/// Follower: stay connected to the leader forever, copying its writes.
+pub async fn follow(engine: Arc<Engine>, status: Arc<Status>) {
+    let leader = status.leader.clone().expect("only followers call this");
+    let mut last_error = String::new();
+    loop {
+        let Err(e) = sync(&leader, &engine, &status).await;
+        lock(&status.link).up = false;
+        // Log each problem once, not four times a second.
+        let error = format!("{e:#}");
+        if error != last_error {
+            warn!(%leader, error, "not connected to the leader; retrying");
+            last_error = error;
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+async fn sync(
+    leader: &str,
+    engine: &Arc<Engine>,
+    status: &Status,
+) -> anyhow::Result<std::convert::Infallible> {
+    let socket = timeout(LEADER_SILENT, TcpStream::connect(leader)).await??;
+    socket.set_nodelay(true)?;
+    let (rd, mut wr) = socket.into_split();
+    let mut rd = BufReader::with_capacity(256 * 1024, rd);
+
+    let seq = engine.last_seq().to_string();
+    let history = engine.history().unwrap_or_else(|| "-".into());
+    let request = format!(
+        "*3\r\n$8\r\nREPLSYNC\r\n${}\r\n{seq}\r\n${}\r\n{history}\r\n",
+        seq.len(),
+        history.len()
+    );
+    wr.write_all(request.as_bytes()).await?;
+    let mut answer = String::new();
+    timeout(FIRST_ANSWER, (&mut rd).take(1024).read_line(&mut answer))
+        .await
+        .context("the leader did not answer")??;
+    let words: Vec<_> = answer.split_whitespace().collect();
+    match *words.as_slice() {
+        ["+CONTINUE", id] => {
+            if engine.history().as_deref() != Some(id) {
+                engine.adopt_history(id)?;
+            }
+            info!(leader, after = seq, "following");
+        }
+        ["+FULLSYNC", id, seq, bytes] => {
+            let (seq, bytes) = (seq.parse()?, bytes.parse()?);
+            info!(leader, seq, bytes, "receiving a full copy");
+            receive_snapshot(&mut rd, engine, id, seq, bytes).await?;
+            lock(&status.link).full_copies += 1;
+            info!(leader, after = seq, "full copy done; following");
+        }
+        [] => bail!("the leader hung up"),
+        _ => bail!("unexpected answer: {}", answer.trim()),
+    }
+
+    // Whichever fails first ends both.
+    tokio::select! {
+        r = receive_records(&mut rd, engine, status) => r,
+        r = send_acks(&mut wr, engine) => r,
+    }
+}
+
+/// Tell the leader how far we are, whenever that changes and at least once per
+/// heartbeat. Separate from receiving, so that one fsync can cover all the
+/// messages that arrived during the previous one. (Waiting for an fsync after
+/// each message made the follower fall further and further behind: the leader
+/// sends about one message per fsync of its own.)
+async fn send_acks(
+    wr: &mut (impl AsyncWriteExt + Unpin),
+    engine: &Engine,
+) -> anyhow::Result<std::convert::Infallible> {
+    loop {
+        let seq = engine.durable_seq();
+        wr.write_all(&seq.to_le_bytes()).await?;
+        if let Ok(woken) = timeout(HEARTBEAT, engine.wait_beyond(seq)).await {
+            woken?;
+        }
+    }
+}
+
+async fn receive_records(
+    rd: &mut (impl AsyncReadExt + Unpin),
+    engine: &Engine,
+    status: &Status,
+) -> anyhow::Result<std::convert::Infallible> {
+    let mut records = Vec::new();
+    let mut unsynced = 0;
+    loop {
+        let message = async {
+            let leader_seq = rd.read_u64_le().await?;
+            let len = u64::from(rd.read_u32_le().await?);
+            records.clear();
+            // Not `vec![0; len]`: a bogus length shouldn't allocate gigabytes.
+            let got = (&mut *rd).take(len).read_to_end(&mut records).await?;
+            ensure!(got as u64 == len, "the leader hung up");
+            Ok(leader_seq)
+        };
+        let leader_seq = timeout(LEADER_SILENT, message)
+            .await
+            .context("the leader went silent")??;
+        let mut rest = &records[..];
+        let mut batch = Vec::new();
+        while !rest.is_empty() {
+            match decode_record(rest) {
+                Ok(Some((record, len))) => {
+                    batch.push(record);
+                    rest = &rest[len..];
+                }
+                Ok(None) => bail!("bad data from the leader: a record is cut off"),
+                Err(e) => bail!("bad data from the leader: {e}"),
+            }
+        }
+        engine.replicate(batch)?;
+        {
+            let mut link = lock(&status.link);
+            link.up = true;
+            link.leader_seq = leader_seq;
+        }
+        let seq = engine.last_seq();
+        engine.write_to_os(seq)?;
+        // If our disk is slower than the leader's, stop reading now and then,
+        // or the records waiting for it would fill the memory.
+        unsynced += records.len();
+        if unsynced > MAX_UNSYNCED {
+            engine.wait_durable(seq).await?;
+            unsynced = 0;
+        }
+    }
+}
+
+async fn receive_snapshot(
+    rd: &mut (impl AsyncReadExt + Unpin),
+    engine: &Arc<Engine>,
+    history: &str,
+    seq: u64,
+    bytes: u64,
+) -> anyhow::Result<()> {
+    // Recovery deletes `snapshot-*.tmp`, so a crash here leaves no litter.
+    let path = engine.data_dir().join("snapshot-from-leader.tmp");
+    let mut file = File::create(&path)?;
+    let mut left = bytes;
+    let mut chunk = Vec::with_capacity(256 * 1024);
+    while left > 0 {
+        chunk.clear();
+        let want = left.min(256 * 1024);
+        let mut part = (&mut *rd).take(want);
+        let got = timeout(LEADER_SILENT, part.read_to_end(&mut chunk)).await?? as u64;
+        ensure!(got == want, "the leader hung up during a full copy");
+        (file, chunk) = blocking(move || {
+            file.write_all(&chunk)?;
+            Ok((file, chunk))
+        })
+        .await?;
+        left -= got;
+    }
+    let (engine, history) = (Arc::clone(engine), history.to_string());
+    blocking(move || {
+        file.sync_all()?;
+        engine.install_snapshot(&path, seq, &history)?;
+        Ok(())
+    })
+    .await
+}
