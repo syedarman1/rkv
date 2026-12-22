@@ -18,6 +18,17 @@ Docker VM's virtual disk. Its fsyncs average about 24 µs, which suggests
 flushes are not passed through to the physical SSD, so durability numbers
 from `linux-docker` mean durable to the VM, not the hardware.
 
+The `rust:1-bookworm` tag moves over time. The exact image used for every
+`linux-docker` run so far is:
+
+```
+rust@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+```
+
+Use that name in place of `rust:1-bookworm` to get the same image. It does not
+pin Redis: `apt-get` installs it at run time, so check the version recorded in
+the `.env` file next to each result.
+
 Toolchain: rustc 1.100.1, `--release`. Each machine is compared only with
 itself; the Redis versions differ between the two, so don't compare across rows
 of different machines.
