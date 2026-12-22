@@ -278,3 +278,132 @@ with M2.
 
 A copy broken on purpose, deleting the log before the new snapshot was safe,
 failed. As in M2, this tests process crashes, not power loss.
+
+## M4: concurrency (2026-12-21)
+
+```sh
+scripts/bench_concurrency.sh mac 3
+scripts/bench_concurrency.sh linux-docker 3   # inside the container, as above
+```
+
+`loadgen` (in `rkv-bench`) sends random GETs and SETs over 100,000 keys with
+100-byte values. "Pipeline 16" means 16 commands per round trip. Numbers are
+medians of 3 one-second runs, in thousands of commands per second. p50 and p99
+for every row are in `bench/results/concurrency-*.csv`.
+
+### One lock vs 64 shards vs a single writer thread
+
+`--fsync never`:
+
+| Traffic | Clients | mac: lock / shards / writer | linux: lock / shards / writer |
+|---|---:|---|---|
+| 80% GET, no pipelining | 1 | 52 / 51 / 30 | 31 / 28 / 15 |
+| 80% GET, no pipelining | 8 | 170 / 182 / 124 | 234 / 230 / 129 |
+| 80% GET, no pipelining | 32 | 196 / 208 / 186 | 505 / 539 / 367 |
+| 80% GET, no pipelining | 128 | 191 / 189 / 173 | 605 / 681 / 583 |
+| 80% GET, pipeline 16 | 1 | 395 / 441 / 361 | 359 / 328 / 192 |
+| 80% GET, pipeline 16 | 8 | 1,389 / 1,554 / 1,440 | 927 / 1,632 / 1,337 |
+| 80% GET, pipeline 16 | 32 | 1,459 / 1,953 / 1,825 | 616 / 2,831 / 2,466 |
+| 80% GET, pipeline 16 | 128 | 1,401 / 1,998 / 1,958 | 580 / 2,917 / 2,412 |
+| 100% SET, pipeline 16 | 1 | 398 / 395 / 292 | 303 / 298 / 183 |
+| 100% SET, pipeline 16 | 8 | 1,040 / 1,170 / 1,089 | 641 / 1,526 / 1,135 |
+| 100% SET, pipeline 16 | 32 | 731 / 1,330 / 1,429 | 587 / 1,540 / 1,583 |
+| 100% SET, pipeline 16 | 128 | 768 / 1,290 / 1,731 | 628 / 1,554 / 1,549 |
+
+`--fsync always`, 80% GET, pipeline 16:
+
+| Clients | mac: lock / shards / writer | linux: lock / shards / writer |
+|---:|---|---|
+| 1 | 4 / 4 / 5 | 37 / 36 / 37 |
+| 8 | 31 / 26 / 29 | 200 / 195 / 202 |
+| 32 | 134 / 105 / 115 | 564 / 602 / 601 |
+| 128 | 488 / 425 / 414 | 852 / 1,617 / 1,666 |
+
+Time per round trip at 128 clients, pipeline 16, 80% GET, `never` (p50 / p99, ms):
+
+| | lock | shards | writer |
+|---|---|---|---|
+| mac | 1.4 / 3.5 | 1.0 / 2.2 | 1.0 / 2.2 |
+| linux-docker | 2.7 / 13.8 | 0.6 / 1.5 | 0.8 / 1.5 |
+
+**What this shows**
+
+- **Without pipelining the design matters little**, except that the single
+  writer is much slower with few clients: every request has to wake another
+  thread.
+- **With pipelining, one lock stops scaling** at 8 to 32 clients. On Linux it
+  even gets slower as clients are added, while shards keep going.
+- **Shards and the single writer are close** when many clients pipeline. On the
+  Mac the writer wins write-only traffic at 128 clients by 34%.
+- **rkv uses 64 shards**: best or close to best in most rows, and little or no
+  penalty for a single client.
+
+**What limits these numbers.** The load generator shares the machine's 11 cores
+with the server, so the top figures are for both together. Runs are short and
+vary: the worst row's fastest run was 1.7x its slowest on the Mac and 2.1x on
+Linux, so ignore differences under about 20%. An earlier Mac set was thrown
+away because unpipelined rows varied by up to 5.7x from run to run.
+
+### The change that mattered most
+
+At first, `--fsync never` made one `write()` system call per SET while holding
+the log lock. Now each batch is written once, outside that lock. Mac, pipeline
+16, thousands of commands per second. The two versions ran about 15 minutes
+apart, not interleaved.
+
+| Traffic | Clients | lock: before / after | shards: before / after | writer: before / after |
+|---|---:|---|---|---|
+| 80% GET | 1 | 393 / 395 | 393 / 441 | 330 / 361 |
+| 80% GET | 8 | 539 / 1,389 | 714 / 1,554 | 1,225 / 1,440 |
+| 80% GET | 32 | 478 / 1,459 | 692 / 1,953 | 1,358 / 1,825 |
+| 80% GET | 128 | 466 / 1,401 | 667 / 1,998 | 1,284 / 1,958 |
+| 100% SET | 1 | 237 / 398 | 224 / 395 | 207 / 292 |
+| 100% SET | 8 | 237 / 1,040 | 178 / 1,170 | 361 / 1,089 |
+| 100% SET | 32 | 244 / 731 | 189 / 1,330 | 375 / 1,429 |
+| 100% SET | 128 | 238 / 768 | 191 / 1,290 | 372 / 1,731 |
+
+### Against Redis, again
+
+Same script as M1, but now rkv also writes its log (`--fsync never`), which the
+M1 version didn't have. Redis runs with persistence off.
+
+| Machine | Pipeline | Test | Redis ops/s | rkv ops/s | rkv vs Redis | in M1 |
+|---|---|---|---:|---:|---:|---:|
+| mac | 1 | GET | 222,767 | 202,922 | −9% | −9% |
+| mac | 1 | SET | 221,729 | 192,493 | −13% | −10% |
+| mac | 16 | GET | 1,964,636 | 2,695,418 | +37% | +33% |
+| mac | 16 | SET | 1,459,854 | 1,642,036 | +12% | −1% |
+| linux-docker | 1 | GET | 262,467 | 236,016 | −10% | −11% |
+| linux-docker | 1 | SET | 266,951 | 236,798 | −11% | −11% |
+| linux-docker | 16 | GET | 2,141,328 | 3,484,320 | +63% | +24% |
+| linux-docker | 16 | SET | 1,953,125 | 1,602,564 | −18% | −38% |
+
+Pipelined writes were the weak spot in M1. On the Mac rkv is now ahead; on Linux
+it still trails, and its p99 there is worse too (2.1 ms against 0.6 ms).
+
+**Why unpipelined traffic trails Redis.** M1 left this open. A profile
+(`bench/results/profile-unpipelined-mac.txt`) shows the server's active time is
+mostly spent in the kernel, sending and receiving on sockets. rkv's own code and
+its locks are a small part, so changing the lock design can't close this gap.
+
+### Snapshot pauses, with shards
+
+`scripts/bench_snapshots.sh`, 1M keys. The pause is the longest any one shard
+was locked.
+
+| | M3, one lock | M4, 64 shards |
+|---|---:|---:|
+| mac, first snapshot after a restart | 29.0–30.2 ms | 0.6–0.7 ms |
+| mac, later snapshots | 8.2–10.3 ms | 0.3 ms |
+| linux-docker, first | 43.6–44.6 ms | 1.1–1.3 ms |
+| linux-docker, later | 11.3–26.4 ms | 0.3–0.8 ms |
+
+The slowest single SET during a snapshot (`never`) fell from 30.2 to 2.9 ms on
+the Mac and from 44.7 to 1.0 ms on Linux. On the Mac, p99.9 during a snapshot is
+still 1.0–2.8 ms, because the disk is busy.
+
+### Crash test
+
+Same harness as M3, 200 runs each: mac `always`, `batch` and `never`,
+linux-docker `always` and `never`. **0 acknowledged writes lost in 1,000 runs**,
+153 of them killed in the middle of a snapshot.

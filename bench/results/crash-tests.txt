@@ -20,3 +20,10 @@ mac:          crash test: fsync=batch runs=200 acknowledged_writes=18151 lost=0 
 mac:          crash test: fsync=never runs=200 acknowledged_writes=128440 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=64 elapsed=56.2s
 linux-docker: crash test: fsync=always runs=200 acknowledged_writes=138182 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=9 elapsed=49.7s
 linux-docker: crash test: fsync=never runs=200 acknowledged_writes=3429037 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=92 elapsed=46.6s
+
+# M4 (2026-12-21): 64 shards. The policies ran side by side.
+mac:          crash test: fsync=always runs=200 acknowledged_writes=25254 lost=0 restarts_from_snapshot=141 killed_mid_snapshot=13 elapsed=49.6s
+mac:          crash test: fsync=batch runs=200 acknowledged_writes=19196 lost=0 restarts_from_snapshot=122 killed_mid_snapshot=7 elapsed=53.1s
+mac:          crash test: fsync=never runs=200 acknowledged_writes=136132 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=49 elapsed=52.4s
+linux-docker: crash test: fsync=always runs=200 acknowledged_writes=176472 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=10 elapsed=47.6s
+linux-docker: crash test: fsync=never runs=200 acknowledged_writes=3424595 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=74 elapsed=45.1s

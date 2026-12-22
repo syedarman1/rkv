@@ -1,0 +1,13 @@
+fsync,phase,sets,p50_us,p99_us,p99.9_us,max_ms,shard_pause_ms,snapshot_ms
+never,no snapshot,39816,2.6,6.8,78.0,2.9,,
+never,snapshot 1,2125,3.6,181.9,999.9,2.2,0.6,116
+never,snapshot 2,1706,2.5,38.8,2478.1,2.8,0.3,87
+never,snapshot 3,1668,2.6,189.2,2816.0,2.8,0.3,90
+never,snapshot 4,1618,2.7,189.2,2371.6,2.4,0.3,91
+never,snapshot 5,1580,2.6,153.5,2451.5,2.9,0.3,88
+always,no snapshot,40016,0.3,1.1,1.6,0.0,,
+always,snapshot 1,4978,0.6,2.2,319.0,0.5,0.7,246
+always,snapshot 2,5401,0.6,2.0,110.1,0.2,0.3,267
+always,snapshot 3,5356,0.6,2.0,2.7,0.2,0.3,263
+always,snapshot 4,5071,0.6,2.0,10.3,0.2,0.3,249
+always,snapshot 5,5146,0.6,2.0,11.1,0.2,0.3,254

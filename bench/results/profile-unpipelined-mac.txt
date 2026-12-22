@@ -1,0 +1,19 @@
+# 'sample' of rkv-server for 3 s: --fsync never, loadgen --clients 32 (unpipelined, 80% GET).
+# cvwait/semaphore/kevent are idle threads waiting.
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        10999
+        semaphore_timedwait_trap  (in libsystem_kernel.dylib)        1055
+        semaphore_wait_trap  (in libsystem_kernel.dylib)        1055
+        kevent  (in libsystem_kernel.dylib)        631
+        __recvfrom  (in libsystem_kernel.dylib)        313
+        __sendto  (in libsystem_kernel.dylib)        257
+        __psynch_mutexwait  (in libsystem_kernel.dylib)        100
+        write  (in libsystem_kernel.dylib)        91
+        mach_absolute_time  (in libsystem_kernel.dylib)        35
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        32
+        _RNvXsi_NtCsaKqRSAUWgOH_5bytes9bytes_mutNtB5_8BytesMutNtNtCsaHfKWZq67oM_4core3fmt5Write9write_str  (in rkv-server)        12
+        _platform_memcmp  (in libsystem_platform.dylib)        11
+        _xzm_free_main  (in libsystem_malloc.dylib)        11
+        _RNvMs_NtCskPVctnkAWZi_10rkv_server4respNtB4_6Parser5parse  (in rkv-server)        10
+        _RNvMs_NtNtNtNtCs5BfLb8yqYVR_5tokio7runtime9scheduler12multi_thread6workerNtB4_7Context13park_internal  (in rkv-server)        6
+        pthread_mutex_lock  (in libsystem_pthread.dylib)        6
