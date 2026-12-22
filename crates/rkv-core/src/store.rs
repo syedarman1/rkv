@@ -132,6 +132,14 @@ impl MemStore {
     }
 }
 
+/// Which of `n` shards a key belongs to. Not the map's own hash: that one is
+/// randomly seeded per map. CRC32 is fast and spreads similar keys well. A
+/// client could pick keys that all land in one shard, but that only brings
+/// back single-lock speed; the map inside still uses a seeded hash.
+pub fn shard_of(key: &[u8], n: usize) -> usize {
+    crc32fast::hash(key) as usize % n
+}
+
 /// Reject keys the store won't accept. Public so the engine can check a key
 /// before it logs the write.
 pub fn validate_key(key: &[u8]) -> Result<()> {

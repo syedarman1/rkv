@@ -43,8 +43,8 @@ enum What {
 /// Snapshots only when the benchmark asks for one.
 fn options(fsync: FsyncPolicy) -> Options {
     Options {
-        fsync,
         snapshot_log_bytes: None,
+        ..fsync.into()
     }
 }
 
@@ -72,11 +72,12 @@ fn key(i: u64, keys: u64) -> Bytes {
 
 fn fill(db: &Engine, args: &Args, writes: u64) -> anyhow::Result<()> {
     for i in 0..writes {
-        db.set(
+        let seq = db.set(
             key(i, args.keys),
             Bytes::from(vec![b'x'; args.value_bytes]),
             None,
         )?;
+        db.write_to_os(seq)?; // as a server does before replying
     }
     Ok(())
 }
@@ -160,7 +161,7 @@ fn time_after(db: Engine, name: &str, dir: &Path, args: &Args) -> anyhow::Result
 }
 
 fn pause(args: &Args) -> anyhow::Result<()> {
-    println!("fsync,phase,sets,p50_us,p99_us,p99.9_us,max_ms,lock_held_ms,snapshot_ms");
+    println!("fsync,phase,sets,p50_us,p99_us,p99.9_us,max_ms,shard_pause_ms,snapshot_ms");
     for (name, policy) in [
         ("never", FsyncPolicy::Never),
         ("always", FsyncPolicy::Always),
@@ -188,7 +189,7 @@ fn pause(args: &Args) -> anyhow::Result<()> {
             let (stats, h) = set_until(&db, args, |db| db.snapshot())?;
             let stats = stats?.context("no snapshot taken")?;
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
-            let extra = format!("{:.1},{:.0}", ms(stats.lock_held), ms(stats.elapsed));
+            let extra = format!("{:.1},{:.0}", ms(stats.longest_pause), ms(stats.elapsed));
             report(&format!("snapshot {run}"), &h, extra);
         }
     }
@@ -215,7 +216,8 @@ fn set_until<T: Send>(
         while !done.load(Ordering::Acquire) {
             let (k, v) = (key(i, args.keys), Bytes::from(vec![b'y'; args.value_bytes]));
             let t = Instant::now();
-            db.set(k, v, None)?;
+            let seq = db.set(k, v, None)?;
+            db.write_to_os(seq)?;
             h.record(t.elapsed().as_nanos() as u64)?;
             while t.elapsed() < Duration::from_micros(50) {
                 std::hint::spin_loop();

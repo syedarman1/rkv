@@ -104,12 +104,24 @@ pub enum WalError {
 }
 
 impl Record {
-    /// Append this record's encoding to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
+        self.op.encode(self.seq, out);
+    }
+}
+
+impl Op {
+    pub fn key(&self) -> &Bytes {
+        match self {
+            Op::Set { key, .. } | Op::Del { key } | Op::Expire { key, .. } => key,
+        }
+    }
+
+    /// Append the encoding of this op as record number `seq` to `out`.
+    pub fn encode(&self, seq: u64, out: &mut Vec<u8>) {
         let start = out.len();
         out.extend_from_slice(&[0; HEADER_LEN]); // len and crc, filled in below
-        out.extend_from_slice(&self.seq.to_le_bytes());
-        match &self.op {
+        out.extend_from_slice(&seq.to_le_bytes());
+        match self {
             Op::Set {
                 key,
                 value,
@@ -284,10 +296,9 @@ pub fn read_closed(path: &Path, first_seq: u64) -> Result<Recovered, WalError> {
 pub struct Wal {
     /// Shared so the engine can fsync on shutdown. `&File` implements
     /// `Write`, so we can append through the `Arc` without a `Mutex`: only
-    /// one thread ever appends (the engine under its write lock, or the log
+    /// one thread at a time appends (one holding the log lock, or the log
     /// thread).
     file: Arc<File>,
-    buf: Vec<u8>,
 }
 
 impl Wal {
@@ -347,29 +358,13 @@ impl Wal {
     fn new(file: File) -> Wal {
         Wal {
             file: Arc::new(file),
-            buf: Vec::with_capacity(4096),
         }
     }
 
-    /// Encode a record into the pending buffer. Nothing reaches the file
-    /// until `flush`.
-    pub fn push(&mut self, record: &Record) {
-        record.encode(&mut self.buf);
-    }
-
-    /// Write all pending records with one `write` call. After this returns
-    /// `Ok`, the bytes are in the OS page cache: they survive the *process*
+    /// Write encoded records with one `write` call. After this returns `Ok`,
+    /// the bytes are in the OS page cache: they survive the *process*
     /// crashing (even `kill -9`), but not a power loss or kernel crash until
     /// they are fsynced.
-    /// Returns how many bytes were written.
-    pub fn flush(&mut self) -> io::Result<u64> {
-        let result = (&*self.file).write_all(&self.buf);
-        let len = self.buf.len() as u64;
-        self.buf.clear();
-        result.map(|()| len)
-    }
-
-    /// Write bytes that were already encoded with [`Record::encode`].
     pub fn append_encoded(&mut self, bytes: &[u8]) -> io::Result<()> {
         (&*self.file).write_all(bytes)
     }
@@ -538,10 +533,11 @@ mod tests {
 
         let (mut wal, rec) = Wal::open(&path, 1).unwrap();
         assert!(rec.records.is_empty());
+        let mut buf = Vec::new();
         for r in sample() {
-            wal.push(&r);
+            r.encode(&mut buf);
         }
-        wal.flush().unwrap();
+        wal.append_encoded(&buf).unwrap();
         drop(wal);
 
         // Simulate a torn write: append half a record.
@@ -562,8 +558,9 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
 
         // Appends continue right after the last good record.
-        wal.push(&set(7, "c", "3"));
-        wal.flush().unwrap();
+        let mut buf = Vec::new();
+        set(7, "c", "3").encode(&mut buf);
+        wal.append_encoded(&buf).unwrap();
         drop(wal);
         let (_, rec) = Wal::open(&path, 1).unwrap();
         assert_eq!(rec.records.len(), 7);

@@ -5,17 +5,16 @@
 //! `main.rs`) so integration tests can start a real server on a random port.
 
 pub mod command;
+pub mod executor;
 pub mod resp;
 
-use std::sync::Arc;
-
 use bytes::BytesMut;
-use rkv_core::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::command::Command;
+use crate::executor::Executor;
 use crate::resp::{Frame, Parser};
 
 /// Read buffer size per connection. Large enough for a deep pipeline of small
@@ -24,19 +23,20 @@ const READ_BUF: usize = 16 * 1024;
 
 /// Accept connections forever, spawning one task per connection.
 ///
-/// Each task gets its own `Arc<Engine>` clone: shared ownership of one
-/// engine, which is freed when the last connection and `main` let go of it.
-pub async fn serve(listener: TcpListener, engine: Arc<Engine>) -> std::io::Result<()> {
+/// Each task gets its own clone of the executor, which holds an `Arc<Engine>`:
+/// shared ownership of one engine, which is freed when the last connection
+/// and `main` let go of it.
+pub async fn serve(listener: TcpListener, executor: Executor) -> std::io::Result<()> {
     info!(addr = %listener.local_addr()?, "listening");
     loop {
         let (socket, peer) = listener.accept().await?;
         // Small request/response traffic: send each reply right away instead
         // of letting Nagle's algorithm hold it back to batch with later ones.
         socket.set_nodelay(true)?;
-        let engine = Arc::clone(&engine);
+        let executor = executor.clone();
         tokio::spawn(async move {
             debug!(%peer, "connected");
-            if let Err(e) = handle(socket, &engine).await {
+            if let Err(e) = handle(socket, &executor).await {
                 warn!(%peer, error = %e, "connection error");
             }
             debug!(%peer, "disconnected");
@@ -50,26 +50,17 @@ pub async fn serve(listener: TcpListener, engine: Arc<Engine>) -> std::io::Resul
 /// for all of that batch's writes to be durable, send all the replies with
 /// one `write_all`, then read more. A client pipelining 16 SETs gets one
 /// durability wait and one write syscall, not 16 of each.
-async fn handle(mut socket: TcpStream, engine: &Engine) -> std::io::Result<()> {
+async fn handle(mut socket: TcpStream, executor: &Executor) -> std::io::Result<()> {
     let mut inbuf = BytesMut::with_capacity(READ_BUF);
     let mut outbuf = BytesMut::with_capacity(READ_BUF);
     let mut parser = Parser::new();
 
     loop {
-        let mut last_seq: Option<u64> = None;
+        let mut batch = Vec::new();
         let mut protocol_error = None;
         loop {
             match parser.parse(&mut inbuf) {
-                Ok(Some(frame)) => {
-                    let (reply, seq) = match Command::from_frame(frame) {
-                        Ok(cmd) => cmd.execute(engine),
-                        Err(reply) => (reply, None),
-                    };
-                    // Sequence numbers only grow, so the last one in the
-                    // batch covers all the others.
-                    last_seq = seq.or(last_seq);
-                    reply.encode(&mut outbuf);
-                }
+                Ok(Some(frame)) => batch.push(Command::from_frame(frame)),
                 Ok(None) => break,
                 Err(e) => {
                     protocol_error = Some(e);
@@ -77,12 +68,22 @@ async fn handle(mut socket: TcpStream, engine: &Engine) -> std::io::Result<()> {
                 }
             }
         }
+        let mut last_seq = None;
+        if !batch.is_empty() {
+            let Some((replies, seq)) = executor.run(batch).await else {
+                return Ok(()); // the single-writer thread died: hang up
+            };
+            for reply in &replies {
+                reply.encode(&mut outbuf);
+            }
+            last_seq = seq;
+        }
 
         // Never acknowledge a write before it is durable. If durability
         // fails, hang up without sending the replies: the client sees an
         // error and must treat those writes as unknown, which is the truth.
         if let Some(seq) = last_seq
-            && let Err(e) = engine.wait_durable(seq).await
+            && let Err(e) = executor.engine().wait_durable(seq).await
         {
             warn!(error = %e, "dropping connection: writes could not be made durable");
             return Ok(());

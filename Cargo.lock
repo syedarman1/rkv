@@ -472,7 +472,10 @@ dependencies = [
  "bytes",
  "clap",
  "hdrhistogram",
+ "rand",
  "rkv-core",
+ "rkv-server",
+ "tokio",
 ]
 
 [[package]]

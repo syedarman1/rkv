@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rkv_core::{Engine, FsyncPolicy};
+use rkv_server::executor::Executor;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,7 +25,10 @@ async fn start() -> SocketAddr {
     // Port 0: the OS picks a free port, so tests never collide.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(rkv_server::serve(listener, Arc::new(engine)));
+    tokio::spawn(rkv_server::serve(
+        listener,
+        Executor::Direct(Arc::new(engine)),
+    ));
     addr
 }
 

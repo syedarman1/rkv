@@ -14,3 +14,6 @@ bytes.workspace = true
 clap.workspace = true
 hdrhistogram.workspace = true
 rkv-core.workspace = true
+rand.workspace = true
+rkv-server = { path = "../rkv-server" }
+tokio.workspace = true

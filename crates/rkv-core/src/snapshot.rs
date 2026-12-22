@@ -1,7 +1,7 @@
 //! Snapshots, and the files in a data directory.
 //!
 //! ```text
-//! snapshot-<S>.snap   the whole database as it was after write number S
+//! snapshot-<S>.snap   the whole database, with every write up to number S
 //! wal-<N>.log         a log segment whose first record is write number N
 //! *.tmp               a snapshot still being written
 //! LOCK                held by the running process
@@ -9,15 +9,23 @@
 //!
 //! # Taking a snapshot
 //!
-//! 1. Under the engine lock: note the last sequence number S, start a new log
-//!    segment at S+1, and copy handles to every entry.
-//! 2. Without the lock: write them to a `.tmp` file, fsync it, rename it to
-//!    its final name, fsync the directory.
-//! 3. Delete older snapshots and every segment that starts at or before S.
+//! 1. Note the last sequence number S and start a new log segment at S+1.
+//! 2. One shard at a time, take its lock and copy handles to its entries.
+//! 3. Wait until the log is as durable as the policy promises for everything
+//!    copied. Then write a `.tmp` file, fsync it, rename it to its final
+//!    name, and fsync the directory.
+//! 4. Delete older snapshots and every segment that starts at or before S.
+//!
+//! Writes continue during step 2, so the copy can hold some writes newer than
+//! S. That is safe because replaying the log from S+1 over it ends in the
+//! right state: every record sets an absolute result, so applying one that is
+//! already included changes nothing in the end. It does need those newer
+//! writes to be in the log, hence the wait in step 3. Otherwise a crash could
+//! recover one key's newer value without another key's older one.
 //!
 //! A crash at any point leaves a usable directory. Before the rename the old
 //! snapshot and all log segments are still there; after it the new snapshot
-//! replaces them, whether or not step 3 finished. Rename is atomic, so a file
+//! replaces them, whether or not step 4 finished. Rename is atomic, so a file
 //! called `.snap` is always complete.
 //!
 //! # Format (little-endian)
@@ -34,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 
-use crate::store::{MemStore, Store};
+use crate::store::{MemStore, Store, shard_of};
 use crate::wal::{WalError, put_bytes, sync_parent_dir, take, take_bytes, take_u64};
 
 const MAGIC: &[u8; 8] = b"RKVSNP\x00\x01";
@@ -160,11 +168,12 @@ fn write_tmp(
     Ok(size + 4)
 }
 
-/// Load the snapshot at `seq`. Returns the store and the file's size.
+/// Load the snapshot at `seq` into `shards` stores. Returns them and the
+/// file's size.
 ///
 /// Any damage is an error. The log it replaced is gone, so there is nothing
 /// to fall back to, and starting with part of the data would hide the loss.
-pub fn load(dir: &Path, seq: u64) -> Result<(MemStore, u64), WalError> {
+pub fn load(dir: &Path, seq: u64, shards: usize) -> Result<(Vec<MemStore>, u64), WalError> {
     let path = snapshot_path(dir, seq);
     let data = fs::read(&path)?;
     let corrupt = |offset: usize, reason| WalError::Corrupt {
@@ -183,13 +192,15 @@ pub fn load(dir: &Path, seq: u64) -> Result<(MemStore, u64), WalError> {
     }
 
     let mut r = body;
-    let mut read_all = || -> Option<MemStore> {
+    let mut read_all = || -> Option<Vec<MemStore>> {
         take(&mut r, MAGIC.len())?;
         if take_u64(&mut r)? != seq {
             return None;
         }
         let count = take_u64(&mut r)?;
-        let mut store = MemStore::with_capacity(count as usize);
+        // A little spare room, as shards are never exactly equal.
+        let room = count as usize / shards * 9 / 8;
+        let mut stores: Vec<_> = (0..shards).map(|_| MemStore::with_capacity(room)).collect();
         for _ in 0..count {
             let key = take_bytes(&mut r)?;
             let value = take_bytes(&mut r)?;
@@ -197,13 +208,15 @@ pub fn load(dir: &Path, seq: u64) -> Result<(MemStore, u64), WalError> {
                 0 => None,
                 _ => Some(take_u64(&mut r)?),
             };
-            store.set(key, value, expire_at).ok()?;
+            stores[shard_of(&key, shards)]
+                .set(key, value, expire_at)
+                .ok()?;
         }
-        Some(store)
+        Some(stores)
     };
-    let store = read_all();
-    match store {
-        Some(store) if r.is_empty() => Ok((store, data.len() as u64)),
+    let stores = read_all();
+    match stores {
+        Some(stores) if r.is_empty() => Ok((stores, data.len() as u64)),
         _ => Err(corrupt(body.len() - r.len(), "unreadable snapshot entry")),
     }
 }
@@ -226,10 +239,11 @@ mod tests {
     fn round_trip() {
         let dir = TempDir::new("snap");
         let size = write(dir.path(), 7, &entries(), || false).unwrap();
-        let (store, loaded) = load(dir.path(), 7).unwrap();
+        let (stores, loaded) = load(dir.path(), 7, 4).unwrap();
         assert_eq!(size, loaded);
-        assert_eq!(store.len(), 100);
+        assert_eq!(stores.iter().map(|s| s.len()).sum::<usize>(), 100);
         for (k, v, ttl) in entries() {
+            let store = &stores[shard_of(&k, 4)];
             assert_eq!(store.get(&k, 0), Some(v));
             assert_eq!(store.expiry(&k, 0), Some(ttl));
         }
@@ -246,9 +260,9 @@ mod tests {
             let mut bad = good.clone();
             bad[i] ^= 1;
             fs::write(&path, &bad).unwrap();
-            assert!(load(dir.path(), 7).is_err(), "flip at {i}");
+            assert!(load(dir.path(), 7, 1).is_err(), "flip at {i}");
             fs::write(&path, &good[..i]).unwrap();
-            assert!(load(dir.path(), 7).is_err(), "cut at {i}");
+            assert!(load(dir.path(), 7, 1).is_err(), "cut at {i}");
         }
     }
 

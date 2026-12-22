@@ -2,16 +2,22 @@
 //!
 //! # Write path
 //!
-//! 1. Take the engine's write lock. Give the change the next sequence number.
-//! 2. Log the record (how depends on the policy, below).
-//! 3. Only if that succeeded, apply the change to the in-memory map.
-//! 4. Release the lock and return the sequence number.
+//! Keys are split over shards by hash, each a map behind its own lock. The
+//! log has a separate lock.
+//!
+//! 1. Lock the key's shard for writing.
+//! 2. Lock the log, take the next sequence number, log the record (how
+//!    depends on the policy, below), unlock the log.
+//! 3. Only if that succeeded, apply the change to the shard's map.
+//! 4. Unlock the shard and return the sequence number.
 //! 5. The caller awaits [`Engine::wait_durable`] for that number before it
 //!    acknowledges the client.
 //!
-//! Records are logged in sequence order under the lock, so the log's order
-//! matches the order changes were applied, and replaying the log rebuilds the
-//! map exactly.
+//! The shard stays locked from 1 to 4, so changes to one key are logged in the
+//! order they are applied, and replaying the log rebuilds the maps exactly.
+//!
+//! Locks are always taken in the same order: shards by index, then the log.
+//! That rules out deadlock.
 //!
 //! # fsync policies and group commit
 //!
@@ -39,15 +45,20 @@
 //! takes the whole buffer, writes it with one `write()`, fsyncs, and
 //! publishes "durable up to seq N". The lock is never held across disk I/O,
 //! and each fsync covers everything that piled up while the last one ran.
-//! `never` still writes inline: with no fsync running, there is nothing for
-//! the write to block behind, and an extra thread hop would only add latency.
+//!
+//! `never` has no log thread, since a thread switch would only add latency.
+//! Instead, a connection that is about to reply writes out the buffer itself
+//! (`write_to_os`). That is one `write` per batch of requests, shared by
+//! everyone waiting. The M3 version made one `write` per SET while holding
+//! the lock, and measuring showed that call, not the map, was what limited
+//! pipelined writes (RESULTS.md, M4).
 //!
 //! # Snapshots
 //!
 //! Once the log has grown enough, a background thread writes a snapshot and
 //! deletes the log it replaces (`snapshot.rs` has the steps and the crash
-//! argument). The engine lock is held only while copying a handle to each
-//! entry, never during file I/O. Values are immutable `Bytes`, so a handle
+//! argument). Each shard is locked only while a handle to each of its entries
+//! is copied, never during file I/O. Values are immutable `Bytes`, so a handle
 //! keeps the old value alive even if the key is overwritten meanwhile.
 //!
 //! # Expiry
@@ -67,10 +78,10 @@
 //! "fsyncgate", 2018). The only safe recovery is a restart, which replays the
 //! log from disk.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -80,8 +91,8 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::snapshot::{self, segment_path};
-use crate::store::{MemStore, Store, validate_key};
-use crate::wal::{self, Op, Record, Wal, WalError};
+use crate::store::{MemStore, Store, shard_of, validate_key};
+use crate::wal::{self, Op, Wal, WalError};
 
 /// The single log file used before snapshots existed (M2).
 const OLD_WAL_FILE: &str = "rkv.wal";
@@ -114,13 +125,19 @@ pub struct Options {
     /// extra writing in proportion: a 10 GB database isn't rewritten for
     /// every 64 MB of log. `None`: never snapshot automatically.
     pub snapshot_log_bytes: Option<u64>,
+    /// Number of independently locked maps. 1 means a single lock.
+    pub shards: usize,
 }
+
+/// See the M4 measurements in RESULTS.md.
+pub const DEFAULT_SHARDS: usize = 64;
 
 impl From<FsyncPolicy> for Options {
     fn from(fsync: FsyncPolicy) -> Options {
         Options {
             fsync,
             snapshot_log_bytes: Some(64 << 20),
+            shards: DEFAULT_SHARDS,
         }
     }
 }
@@ -151,8 +168,8 @@ pub struct SnapshotStats {
     pub seq: u64,
     pub keys: usize,
     pub bytes: u64,
-    /// How long writers were blocked.
-    pub lock_held: Duration,
+    /// The longest that any one shard was locked.
+    pub longest_pause: Duration,
     pub elapsed: Duration,
 }
 
@@ -163,48 +180,30 @@ struct Durable {
     failed: bool,
 }
 
-/// Where a write's record goes while the engine lock is held.
-enum Sink {
-    /// `never`: `write()` straight to the file.
-    Inline(Wal),
-    /// `always` / `batch`: append to `Shared::pending` for the log thread.
-    Buffered,
-}
+/// One map and its lock. Aligned so that two shards never share a cache line
+/// (128 bytes on Apple chips): otherwise cores using different shards would
+/// still slow each other down.
+#[repr(align(128))]
+struct Shard(RwLock<MemStore>);
 
-struct Inner {
-    store: MemStore,
-    sink: Sink,
+/// Everything the log lock protects.
+struct Log {
     next_seq: u64,
+    /// Encoded records not yet written to the file.
+    pending: Vec<u8>,
+    /// Where to switch to a new segment: (offset in `pending`, first sequence
+    /// number of the new segment).
+    rotations: Vec<(usize, u64)>,
     /// First sequence number of the current log segment.
     segment_start: u64,
     /// Bytes logged since the last snapshot.
-    log_bytes: u64,
-    /// Take a snapshot when `log_bytes` reaches this.
+    bytes: u64,
+    /// Take a snapshot when `bytes` reaches this.
     snapshot_at: u64,
-}
-
-/// Encoded records waiting for the log thread.
-struct Pending {
-    bytes: Vec<u8>,
-    last_seq: u64,
-    /// Where to switch to a new segment: (offset in `bytes`, first sequence
-    /// number of the new segment).
-    rotations: Vec<(usize, u64)>,
-}
-
-/// State shared between writers and the background threads.
-struct Shared {
-    pending: Mutex<Pending>,
-    /// Signalled when records are added to `pending`, or on shutdown.
-    wake: Condvar,
-    shutdown: AtomicBool,
-    failed: AtomicBool,
-    snapshot_wanted: AtomicBool,
 }
 
 pub struct Engine {
     core: Arc<Core>,
-    durable: watch::Receiver<Durable>,
     log_thread: JoinSlot,
     snapshot_thread: JoinSlot,
     expiry_thread: JoinSlot,
@@ -212,12 +211,30 @@ pub struct Engine {
 
 type JoinSlot = Mutex<Option<JoinHandle<()>>>;
 
+/// `never` only: the log file, written by whichever connection needs it.
+/// (With the other policies the log thread owns the file.)
+struct OsWriter {
+    wal: Wal,
+    /// Swapped with `Log::pending`, so neither is reallocated.
+    batch: Vec<u8>,
+}
+
 /// The part of the engine its background threads also need.
 struct Core {
     dir: PathBuf,
     options: Options,
-    inner: RwLock<Inner>,
-    shared: Arc<Shared>,
+    shards: Box<[Shard]>,
+    log: Mutex<Log>,
+    /// Signalled when there is something new in `log`, or on shutdown.
+    wake: Condvar,
+    durable: watch::Sender<Durable>,
+    /// Always locked before `log`, never while holding it.
+    os_writer: Option<Mutex<OsWriter>>,
+    /// `never` only: every write up to this one has reached the OS.
+    written: AtomicU64,
+    shutdown: AtomicBool,
+    failed: AtomicBool,
+    snapshot_wanted: AtomicBool,
     /// Held while taking a snapshot, so there is only ever one at a time.
     snapshotting: Mutex<()>,
     /// Locked for as long as the engine is open.
@@ -236,96 +253,88 @@ impl Engine {
         std::fs::create_dir_all(dir)?;
         let dir_lock = lock_dir(dir)?;
         let Recovery {
-            store,
+            stores,
             wal,
             segment_start,
             log_bytes,
             snapshot_bytes,
             mut stats,
-        } = recover(dir)?;
-        let last_seq = stats.last_seq;
+        } = recover(dir, options.shards.max(1))?;
 
-        let shared = Arc::new(Shared {
-            pending: Mutex::new(Pending {
-                bytes: Vec::new(),
-                last_seq,
-                rotations: Vec::new(),
-            }),
-            wake: Condvar::new(),
-            shutdown: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            snapshot_wanted: AtomicBool::new(false),
-        });
-        let (tx, rx) = watch::channel(Durable {
-            seq: last_seq,
-            failed: false,
-        });
-        let (sink, log_thread) = match options.fsync {
-            FsyncPolicy::Never => (Sink::Inline(wal), None),
-            FsyncPolicy::Always | FsyncPolicy::Batch(_) => {
-                let delay = match options.fsync {
-                    FsyncPolicy::Batch(delay) => delay,
-                    _ => Duration::ZERO,
-                };
-                let (dir, shared) = (dir.to_path_buf(), Arc::clone(&shared));
-                let thread = spawn("rkv-wal", move || {
-                    run_log_thread(wal, &dir, &shared, &tx, delay);
-                });
-                (Sink::Buffered, Some(thread))
+        let (os_writer, log_thread_wal) = match options.fsync {
+            FsyncPolicy::Never => {
+                let batch = Vec::new();
+                (Some(Mutex::new(OsWriter { wal, batch })), None)
             }
+            _ => (None, Some(wal)),
         };
-
         let core = Arc::new(Core {
             dir: dir.to_path_buf(),
             options,
-            inner: RwLock::new(Inner {
-                store,
-                sink,
-                next_seq: last_seq + 1,
+            shards: stores.into_iter().map(|s| Shard(RwLock::new(s))).collect(),
+            log: Mutex::new(Log {
+                next_seq: stats.last_seq + 1,
+                pending: Vec::new(),
+                rotations: Vec::new(),
                 segment_start,
-                log_bytes,
+                bytes: log_bytes,
                 snapshot_at: options.snapshot_at(snapshot_bytes),
             }),
-            shared,
+            wake: Condvar::new(),
+            durable: watch::Sender::new(Durable {
+                seq: stats.last_seq,
+                failed: false,
+            }),
+            os_writer,
+            written: AtomicU64::new(stats.last_seq),
+            shutdown: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            snapshot_wanted: AtomicBool::new(false),
             snapshotting: Mutex::new(()),
             _dir_lock: dir_lock,
         });
-        let snapshot_thread = options.snapshot_log_bytes.map(|_| {
+        let start = |name, run: fn(&Core)| {
             let core = Arc::clone(&core);
-            spawn("rkv-snapshot", move || core.run_snapshot_thread())
-        });
-        let expiry_thread = {
-            let core = Arc::clone(&core);
-            spawn("rkv-expiry", move || core.run_expiry_thread())
+            spawn(name, move || run(&core))
         };
+        let log_thread = log_thread_wal.map(|wal| {
+            let core = Arc::clone(&core);
+            spawn("rkv-wal", move || core.run_log_thread(wal))
+        });
+        let snapshot_thread = options
+            .snapshot_log_bytes
+            .map(|_| start("rkv-snapshot", Core::run_snapshot_thread));
+        let expiry_thread = start("rkv-expiry", Core::run_expiry_thread);
         stats.elapsed = started.elapsed();
         let engine = Engine {
-            core,
-            durable: rx,
             log_thread: Mutex::new(log_thread),
             snapshot_thread: Mutex::new(snapshot_thread),
             expiry_thread: Mutex::new(Some(expiry_thread)),
+            core,
         };
         Ok((engine, stats))
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
-        self.core.read().store.get(key, now_ms())
+        self.core.read(self.core.index(key)).get(key, now_ms())
     }
 
     pub fn contains(&self, key: &[u8]) -> bool {
-        self.core.read().store.contains(key, now_ms())
+        self.core.read(self.core.index(key)).contains(key, now_ms())
     }
 
     /// When a key expires. `None`: no such key. `Some(None)`: never.
     pub fn expiry(&self, key: &[u8]) -> Option<Option<u64>> {
-        self.core.read().store.expiry(key, now_ms())
+        self.core.read(self.core.index(key)).expiry(key, now_ms())
     }
 
     /// Keys stored. Like Redis's DBSIZE, this includes expired keys that
-    /// haven't been cleaned up yet.
+    /// haven't been cleaned up yet. Shards are counted one after another, so
+    /// with writes going on this is not one exact moment.
     pub fn len(&self) -> usize {
-        self.core.read().store.len()
+        (0..self.core.shards.len())
+            .map(|i| self.core.read(i).len())
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -343,18 +352,14 @@ impl Engine {
     ) -> Result<u64, EngineError> {
         validate_key(&key)?; // before logging: never log a write we'd reject
         self.check_failed()?;
-        let mut inner = self.core.write();
-        let seq = inner.next_seq;
+        let mut store = self.core.write(self.core.index(&key));
         let op = Op::Set {
-            key: key.clone(), // `Bytes` clone: a refcount bump, not a copy
-            value: value.clone(),
+            key,
+            value,
             expire_at,
         };
-        self.log(&mut inner, &[Record { seq, op }])?;
-        inner
-            .store
-            .set(key, value, expire_at)
-            .expect("key was validated above");
+        let seq = self.append(&[&op]);
+        apply(&mut store, op).expect("key was validated above");
         Ok(seq)
     }
 
@@ -363,22 +368,19 @@ impl Engine {
     /// passed deletes the key, as in Redis.
     pub fn expire(&self, key: &Bytes, at: u64) -> Result<Option<u64>, EngineError> {
         self.check_failed()?;
-        let mut inner = self.core.write();
+        let mut store = self.core.write(self.core.index(key));
         let now = now_ms();
-        if !inner.store.contains(key, now) {
+        if !store.contains(key, now) {
             return Ok(None);
         }
-        let seq = inner.next_seq;
         let key = key.clone();
         let op = if at <= now {
             Op::Del { key }
         } else {
             Op::Expire { key, at }
         };
-        let record = [Record { seq, op }];
-        self.log(&mut inner, &record)?;
-        let [Record { op, .. }] = record;
-        apply(&mut inner.store, op).expect("key exists, so it is valid");
+        let seq = self.append(&[&op]);
+        apply(&mut store, op).expect("key exists, so it is valid");
         Ok(Some(seq))
     }
 
@@ -387,32 +389,35 @@ impl Engine {
     /// exist are logged, so a DEL of missing keys writes nothing.
     pub fn del(&self, keys: &[Bytes]) -> Result<(usize, Option<u64>), EngineError> {
         self.check_failed()?;
-        let mut inner = self.core.write();
-        let now = now_ms();
+        // Lock every shard involved before changing anything, so other
+        // clients see all the keys disappear at once. The `BTreeSet` gives
+        // the shards in index order, which every thread must follow: two DELs
+        // locking the same shards in opposite orders would deadlock.
+        let core = &self.core;
+        let shards: BTreeSet<usize> = keys.iter().map(|k| core.index(k)).collect();
+        let mut stores: BTreeMap<_, _> = shards.into_iter().map(|i| (i, core.write(i))).collect();
 
         // A key named twice is deleted once, as in Redis.
         // (A plain loop, not `.filter()`: `filter` passes each item as
         // `&&Bytes`, and a borrow taken through that outer reference only
         // lives for one closure call, too short to keep in `seen`.)
+        let now = now_ms();
         let mut seen: HashSet<&[u8]> = HashSet::new();
-        let mut records = Vec::new();
+        let mut ops = Vec::new();
         for key in keys {
-            if inner.store.contains(key, now) && seen.insert(key) {
-                records.push(Record {
-                    seq: inner.next_seq + records.len() as u64,
-                    op: Op::Del { key: key.clone() },
-                });
+            if stores[&core.index(key)].contains(key, now) && seen.insert(key) {
+                ops.push(Op::Del { key: key.clone() });
             }
         }
-        let Some(last) = records.last().map(|r| r.seq) else {
+        if ops.is_empty() {
             return Ok((0, None));
-        };
-        self.log(&mut inner, &records)?;
-        let n = records.len();
-        for record in records {
-            apply(&mut inner.store, record.op).expect("DEL cannot fail");
         }
-        Ok((n, Some(last)))
+        let last = self.append(&ops.iter().collect::<Vec<_>>());
+        for op in &ops {
+            let store = stores.get_mut(&core.index(op.key()));
+            store.expect("locked above").del(op.key());
+        }
+        Ok((ops.len(), Some(last)))
     }
 
     /// Take a snapshot now and delete the log it replaces. Blocks until the
@@ -426,17 +431,15 @@ impl Engine {
     /// policy promises. Async, so a connection waiting here doesn't block a
     /// runtime thread.
     pub async fn wait_durable(&self, seq: u64) -> Result<(), EngineError> {
-        if self.core.options.fsync == FsyncPolicy::Never {
-            // Inline writes already reached the OS before `set` returned.
-            return self.check_failed();
+        if self.core.os_writer.is_some() {
+            return self.write_to_os(seq);
         }
-        // Each waiter needs its own receiver; cloning one is cheap.
-        let mut rx = self.durable.clone();
+        let mut rx = self.core.durable.subscribe();
         let state = rx
             .wait_for(|d| d.failed || d.seq >= seq)
             .await
             .map(|d| *d)
-            .map_err(|_| EngineError::Failed)?; // log thread is gone
+            .map_err(|_| EngineError::Failed)?;
         if state.failed {
             Err(EngineError::Failed)
         } else {
@@ -444,74 +447,70 @@ impl Engine {
         }
     }
 
+    /// With `never`, make sure every write up to `seq` has reached the OS.
+    /// Does nothing under the other policies, where the log thread writes.
+    pub fn write_to_os(&self, seq: u64) -> Result<(), EngineError> {
+        if let Some(writer) = &self.core.os_writer {
+            self.core.write_to_os(writer, seq);
+        }
+        self.check_failed()
+    }
+
     /// Stop the background threads. The log thread first writes and syncs
     /// everything pending; a snapshot in progress is abandoned. Called on
     /// clean shutdown; also runs on drop.
     pub fn shutdown(&self) {
-        let shared = &self.core.shared;
+        let core = &self.core;
         {
             // Set the flag under the mutex the log thread waits with.
             // Otherwise it could check the flag, miss this change, and then
             // sleep through the notification.
-            let _pending = lock(&shared.pending);
-            shared.shutdown.store(true, Ordering::Release);
+            let _log = lock(&core.log);
+            core.shutdown.store(true, Ordering::Release);
         }
-        shared.wake.notify_all();
+        core.wake.notify_all();
         for slot in [&self.snapshot_thread, &self.expiry_thread, &self.log_thread] {
             if let Some(handle) = lock(slot).take() {
                 handle.thread().unpark();
                 let _ = handle.join();
             }
         }
-        if let Sink::Inline(wal) = &self.core.read().sink {
-            // Best effort: nobody was promised durability, but a clean
-            // shutdown shouldn't leave data only in the page cache.
-            let _ = wal.file().sync_data();
-        }
+        // Best effort: `never` promised no durability, but a clean shutdown
+        // shouldn't leave data only in the page cache.
+        let _ = core.sync_os_writer();
     }
 
-    /// Log records (already in sequence order) and use up their sequence
-    /// numbers. Called with the engine write lock held, which is what keeps
-    /// the log in order.
-    fn log(&self, inner: &mut Inner, records: &[Record]) -> Result<(), EngineError> {
-        let shared = &self.core.shared;
-        inner.log_bytes += match &mut inner.sink {
-            Sink::Inline(wal) => {
-                for r in records {
-                    wal.push(r);
-                }
-                wal.flush().map_err(|e| {
-                    error!(error = %e, "WAL write failed; disabling writes");
-                    shared.failed.store(true, Ordering::Release);
-                    EngineError::Failed
-                })?
-            }
-            Sink::Buffered => {
-                let mut pending = lock(&shared.pending);
-                let before = pending.bytes.len();
-                for r in records {
-                    r.encode(&mut pending.bytes);
-                }
-                pending.last_seq = records.last().map_or(pending.last_seq, |r| r.seq);
-                let added = pending.bytes.len() - before;
-                drop(pending);
-                shared.wake.notify_one();
-                added as u64
-            }
-        };
-        inner.next_seq += records.len() as u64;
+    /// Add changes to the log buffer and return the last sequence number used.
+    /// The caller holds the write locks of the shards involved. Only a copy in
+    /// memory: this lock is shared by all shards, so no I/O happens under it.
+    fn append(&self, ops: &[&Op]) -> u64 {
+        let core = &self.core;
+        let mut guard = lock(&core.log);
+        // A plain `&mut Log`, so the compiler can see that its fields are
+        // borrowed separately.
+        let log = &mut *guard;
+        let before = log.pending.len();
+        for op in ops {
+            op.encode(log.next_seq, &mut log.pending);
+            log.next_seq += 1;
+        }
+        let last = log.next_seq - 1;
+        log.bytes += (log.pending.len() - before) as u64;
+        let want_snapshot = log.bytes >= log.snapshot_at;
+        drop(guard);
+        core.wake.notify_one();
 
-        if inner.log_bytes >= inner.snapshot_at
-            && !shared.snapshot_wanted.swap(true, Ordering::AcqRel)
+        if want_snapshot
+            && !core.snapshot_wanted.swap(true, Ordering::AcqRel)
             && let Some(thread) = &*lock(&self.snapshot_thread)
         {
             thread.thread().unpark();
         }
-        Ok(())
+        last
     }
 
     fn check_failed(&self) -> Result<(), EngineError> {
-        if self.core.shared.failed.load(Ordering::Acquire) {
+        if self.core.failed.load(Ordering::Acquire) {
             Err(EngineError::Failed)
         } else {
             Ok(())
@@ -527,84 +526,141 @@ impl Options {
 }
 
 impl Core {
-    fn read(&self) -> RwLockReadGuard<'_, Inner> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    fn index(&self, key: &[u8]) -> usize {
+        shard_of(key, self.shards.len())
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, Inner> {
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    fn read(&self, shard: usize) -> RwLockReadGuard<'_, MemStore> {
+        let lock = &self.shards[shard].0;
+        lock.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self, shard: usize) -> RwLockWriteGuard<'_, MemStore> {
+        let lock = &self.shards[shard].0;
+        lock.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn stopping(&self) -> bool {
-        self.shared.shutdown.load(Ordering::Acquire)
+        self.shutdown.load(Ordering::Acquire)
     }
 
     fn snapshot(&self) -> std::io::Result<Option<SnapshotStats>> {
         let _one_at_a_time = lock(&self.snapshotting);
         let started = Instant::now();
-        let mut inner = self.write();
-        let locked = Instant::now();
-        let first = inner.next_seq;
-        if inner.segment_start == first {
+        let Some(first) = self.start_segment() else {
             return Ok(None);
-        }
-        self.start_segment(&mut inner, first)?;
-        inner.segment_start = first;
-        inner.log_bytes = 0;
+        };
 
-        // From here on only reading: let other readers back in.
-        let inner = RwLockWriteGuard::downgrade(inner);
-        let now = now_ms();
-        let mut entries = Vec::with_capacity(inner.store.len());
-        entries.extend(
-            inner
-                .store
-                .iter()
-                .filter(|(_, _, at)| at.is_none_or(|at| now < at))
-                .map(|(k, v, at)| (k.clone(), v.clone(), at)),
-        );
-        drop(inner);
-        let lock_held = locked.elapsed();
+        let mut entries = Vec::new();
+        let mut longest_pause = Duration::ZERO;
+        for i in 0..self.shards.len() {
+            let store = self.read(i);
+            let locked = Instant::now();
+            let now = now_ms();
+            entries.reserve(store.len());
+            entries.extend(
+                store
+                    .iter()
+                    .filter(|(_, _, at)| at.is_none_or(|at| now < at))
+                    .map(|(k, v, at)| (k.clone(), v.clone(), at)),
+            );
+            drop(store);
+            longest_pause = longest_pause.max(locked.elapsed());
+        }
+        let newest = lock(&self.log).next_seq - 1;
+        self.wait_logged(newest)?;
 
         let seq = first - 1;
         let bytes = snapshot::write(&self.dir, seq, &entries, || self.stopping())?;
         snapshot::remove_obsolete(&self.dir, seq)?;
-        self.write().snapshot_at = self.options.snapshot_at(bytes);
+        lock(&self.log).snapshot_at = self.options.snapshot_at(bytes);
         Ok(Some(SnapshotStats {
             seq,
             keys: entries.len(),
             bytes,
-            lock_held,
+            longest_pause,
             elapsed: started.elapsed(),
         }))
     }
 
-    /// Send every record from `first` onwards to a new log segment.
-    fn start_segment(&self, inner: &mut Inner, first: u64) -> std::io::Result<()> {
-        match &mut inner.sink {
-            Sink::Inline(wal) => {
-                // Not fsynced: `never` promises nothing about power loss.
-                *wal = Wal::create(&segment_path(&self.dir, first), false).inspect_err(|_| {
-                    // The file may exist now, so carrying on in the old
-                    // segment would leave a log we'd refuse to replay.
-                    self.shared.failed.store(true, Ordering::Release);
-                })?;
+    /// Send every record from now on to a new log segment. Returns the first
+    /// sequence number in it, or `None` if the current one is still empty.
+    fn start_segment(&self) -> Option<u64> {
+        let mut guard = lock(&self.log);
+        let log = &mut *guard;
+        let first = log.next_seq;
+        if log.segment_start == first {
+            return None;
+        }
+        // Only mark the spot; whoever writes the file makes the switch.
+        log.rotations.push((log.pending.len(), first));
+        self.wake.notify_one();
+        log.segment_start = first;
+        log.bytes = 0;
+        Some(first)
+    }
+
+    /// Block until every write up to `seq` is on disk. For the snapshot
+    /// thread; connections use the async `Engine::wait_durable`.
+    fn wait_logged(&self, seq: u64) -> std::io::Result<()> {
+        if self.options.fsync == FsyncPolicy::Never {
+            return self.sync_os_writer();
+        }
+        loop {
+            let durable = *self.durable.borrow();
+            if durable.failed {
+                return Err(std::io::Error::other("the log failed"));
             }
-            Sink::Buffered => {
-                // Only mark the spot; the log thread makes the switch.
-                let mut pending = lock(&self.shared.pending);
-                let at = pending.bytes.len();
-                pending.rotations.push((at, first));
-                drop(pending);
-                self.shared.wake.notify_one();
+            if durable.seq >= seq {
+                return Ok(());
+            }
+            // The log thread finishes its work even during a shutdown.
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// With `never`: make sure every write up to `seq` has reached the OS.
+    /// If another thread is already writing, wait for it; its batch probably
+    /// covers `seq` too, so many connections share one `write` call.
+    fn write_to_os(&self, writer: &Mutex<OsWriter>, seq: u64) {
+        if self.written.load(Ordering::Acquire) >= seq {
+            return;
+        }
+        let mut writer = lock(writer);
+        if self.written.load(Ordering::Acquire) >= seq || self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let OsWriter { wal, batch } = &mut *writer;
+        let (upto, rotations) = lock(&self.log).take_pending(batch);
+        let result = write_batch(wal, &self.dir, batch, &rotations, false);
+        batch.clear();
+        match result {
+            Ok(()) => self.written.store(upto, Ordering::Release),
+            Err(e) => {
+                error!(error = %e, "WAL write failed; disabling writes");
+                self.failed.store(true, Ordering::Release);
             }
         }
-        Ok(())
+    }
+
+    /// With `never`: write out everything logged so far, and fsync it.
+    fn sync_os_writer(&self) -> std::io::Result<()> {
+        let Some(writer) = &self.os_writer else {
+            return Ok(());
+        };
+        let newest = lock(&self.log).next_seq - 1;
+        self.write_to_os(writer, newest);
+        if self.failed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("the log failed"));
+        }
+        // Sync through a second handle, so writers aren't locked out.
+        let file = lock(writer).wal.file();
+        file.sync_data()
     }
 
     fn run_snapshot_thread(&self) {
         while !self.stopping() {
-            if !self.shared.snapshot_wanted.swap(false, Ordering::AcqRel) {
+            if !self.snapshot_wanted.swap(false, Ordering::AcqRel) {
                 // An `unpark` that came just before this makes `park` return
                 // at once, so a request can't be missed.
                 thread::park();
@@ -614,7 +670,7 @@ impl Core {
                 Ok(Some(s)) => info!(
                     keys = s.keys,
                     bytes = s.bytes,
-                    lock_held_ms = s.lock_held.as_secs_f64() * 1000.0,
+                    longest_pause_ms = s.longest_pause.as_secs_f64() * 1000.0,
                     elapsed_ms = s.elapsed.as_secs_f64() * 1000.0,
                     "snapshot written"
                 ),
@@ -627,26 +683,98 @@ impl Core {
     }
 
     fn run_expiry_thread(&self) {
+        let mut next = 0;
         while !self.stopping() {
             let started = Instant::now();
-            // Short lock holds: at most 20 keys at a time.
-            while self.read().store.has_ttl_keys() && started.elapsed() < EXPIRY_BUDGET {
-                let mut inner = self.write();
-                let (looked, expired) = inner.store.sample_expired(now_ms(), EXPIRY_SAMPLE);
-                for key in &expired {
-                    inner.store.del(key);
-                }
-                if expired.len() * 4 <= looked {
+            // Start where the last round stopped, so if the time runs out
+            // the later shards still get their turn.
+            for _ in 0..self.shards.len() {
+                if started.elapsed() >= EXPIRY_BUDGET {
                     break;
                 }
+                self.expire_some(next % self.shards.len(), started);
+                next += 1;
             }
             thread::park_timeout(EXPIRY_INTERVAL);
         }
     }
+
+    fn expire_some(&self, shard: usize, started: Instant) {
+        // Short lock holds: at most 20 keys at a time.
+        while self.read(shard).has_ttl_keys() && started.elapsed() < EXPIRY_BUDGET {
+            let mut store = self.write(shard);
+            let (looked, expired) = store.sample_expired(now_ms(), EXPIRY_SAMPLE);
+            for key in &expired {
+                store.del(key);
+            }
+            if expired.len() * 4 <= looked {
+                break;
+            }
+        }
+    }
+
+    /// The log thread: take everything pending, write it, fsync, publish. A
+    /// plain OS thread rather than an async task, because `write` and fsync
+    /// block for milliseconds, and blocking an async runtime thread would
+    /// stall every connection scheduled on it.
+    fn run_log_thread(&self, mut wal: Wal) {
+        let delay = match self.options.fsync {
+            FsyncPolicy::Batch(delay) => delay,
+            _ => Duration::ZERO,
+        };
+        // Two buffers, swapped each round: writers fill one while we write
+        // the other, and neither is reallocated in steady state.
+        let mut batch = Vec::new();
+        loop {
+            let (upto, rotations);
+            {
+                let mut log = lock(&self.log);
+                while log.nothing_pending() && !self.stopping() {
+                    log = self.wake.wait(log).unwrap_or_else(|e| e.into_inner());
+                }
+                if log.nothing_pending() {
+                    return; // shutting down with nothing left to write
+                }
+                if !delay.is_zero() {
+                    // batch: let more records pile up (without the lock)
+                    drop(log);
+                    thread::sleep(delay);
+                    log = lock(&self.log);
+                }
+                (upto, rotations) = log.take_pending(&mut batch);
+            }
+
+            let result = write_batch(&mut wal, &self.dir, &batch, &rotations, true);
+            batch.clear();
+            if let Err(e) = result {
+                error!(error = %e, "WAL write or fsync failed; disabling writes");
+                self.failed.store(true, Ordering::Release);
+                self.durable.send_modify(|d| d.failed = true);
+                return;
+            }
+            self.durable.send_replace(Durable {
+                seq: upto,
+                failed: false,
+            });
+        }
+    }
+}
+
+impl Log {
+    fn nothing_pending(&self) -> bool {
+        self.pending.is_empty() && self.rotations.is_empty()
+    }
+
+    /// Swap the waiting records into `batch` (which must be empty). Returns
+    /// the last sequence number in it and the segment switches to make.
+    fn take_pending(&mut self, batch: &mut Vec<u8>) -> (u64, Vec<(usize, u64)>) {
+        std::mem::swap(&mut self.pending, batch);
+        (self.next_seq - 1, std::mem::take(&mut self.rotations))
+    }
 }
 
 struct Recovery {
-    store: MemStore,
+    stores: Vec<MemStore>,
     wal: Wal,
     segment_start: u64,
     log_bytes: u64,
@@ -655,7 +783,7 @@ struct Recovery {
 }
 
 /// Rebuild the state from the files in `dir`.
-fn recover(dir: &Path) -> Result<Recovery, WalError> {
+fn recover(dir: &Path, shards: usize) -> Result<Recovery, WalError> {
     let old_wal = dir.join(OLD_WAL_FILE);
     if old_wal.exists() {
         std::fs::rename(&old_wal, segment_path(dir, 1))?;
@@ -663,16 +791,16 @@ fn recover(dir: &Path) -> Result<Recovery, WalError> {
     for tmp in snapshot::list(dir)?.temps {
         std::fs::remove_file(tmp)?; // a crash interrupted this snapshot
     }
-    let (mut store, mut last_seq, snapshot_bytes) = match snapshot::list(dir)?.snapshots.last() {
+    let (mut stores, mut last_seq, snapshot_bytes) = match snapshot::list(dir)?.snapshots.last() {
         Some(&seq) => {
-            let (store, bytes) = snapshot::load(dir, seq)?;
+            let (stores, bytes) = snapshot::load(dir, seq, shards)?;
             // A crash may have come before these were deleted.
             snapshot::remove_obsolete(dir, seq)?;
-            (store, seq, bytes)
+            (stores, seq, bytes)
         }
-        None => (MemStore::new(), 0, 0),
+        None => ((0..shards).map(|_| MemStore::new()).collect(), 0, 0),
     };
-    let snapshot_keys = store.len();
+    let snapshot_keys = stores.iter().map(Store::len).sum();
 
     let mut segments = snapshot::list(dir)?.segments;
     if segments.is_empty() {
@@ -705,7 +833,8 @@ fn recover(dir: &Path) -> Result<Recovery, WalError> {
             last_seq = record.seq;
             // Only valid keys are ever logged, so this cannot fail unless
             // the file was produced by something else.
-            apply(&mut store, record.op).map_err(|_| WalError::Corrupt {
+            let shard = shard_of(record.op.key(), shards);
+            apply(&mut stores[shard], record.op).map_err(|_| WalError::Corrupt {
                 file: path.clone(),
                 offset: 0,
                 reason: "record holds an invalid key",
@@ -719,11 +848,11 @@ fn recover(dir: &Path) -> Result<Recovery, WalError> {
             snapshot_keys,
             records,
             discarded_bytes,
-            keys: store.len(),
+            keys: stores.iter().map(Store::len).sum(),
             last_seq,
             elapsed: Duration::ZERO, // set by the caller
         },
-        store,
+        stores,
         wal: live.expect("the last segment was opened"),
         segment_start,
         log_bytes,
@@ -778,81 +907,28 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
         .expect("spawn background thread")
 }
 
-/// The log thread: take everything pending, write it, fsync, publish. A plain
-/// OS thread rather than an async task, because `write` and fsync block for
-/// milliseconds, and blocking an async runtime thread would stall every
-/// connection scheduled on it.
-fn run_log_thread(
-    mut wal: Wal,
-    dir: &Path,
-    shared: &Shared,
-    tx: &watch::Sender<Durable>,
-    delay: Duration,
-) {
-    // Two buffers, swapped each round: writers fill one while we write the
-    // other, and neither is reallocated in steady state.
-    let mut batch = Vec::new();
-    loop {
-        let (upto, rotations);
-        {
-            let mut pending = lock(&shared.pending);
-            while pending.is_empty() && !shared.shutdown.load(Ordering::Acquire) {
-                pending = shared.wake.wait(pending).unwrap_or_else(|e| e.into_inner());
-            }
-            if pending.is_empty() {
-                return; // shutting down with nothing left to write
-            }
-            if !delay.is_zero() {
-                // batch: let more records pile up (without holding the lock)
-                drop(pending);
-                thread::sleep(delay);
-                pending = lock(&shared.pending);
-            }
-            std::mem::swap(&mut pending.bytes, &mut batch);
-            upto = pending.last_seq;
-            rotations = std::mem::take(&mut pending.rotations);
-        }
-
-        let result = write_batch(&mut wal, dir, &batch, &rotations);
-        batch.clear();
-        if let Err(e) = result {
-            error!(error = %e, "WAL write or fsync failed; disabling writes");
-            shared.failed.store(true, Ordering::Release);
-            tx.send_modify(|d| d.failed = true);
-            return;
-        }
-        tx.send_replace(Durable {
-            seq: upto,
-            failed: false,
-        });
-    }
-}
-
-impl Pending {
-    fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.rotations.is_empty()
-    }
-}
-
-/// Write and fsync a batch, switching segments where asked. Each segment is
-/// synced before the next one is created, so a segment that has a successor
-/// is always complete.
+/// Write a batch, switching segments where asked. With `sync`, also fsync it,
+/// and always finish one segment before creating the next, so that a segment
+/// with a successor is complete even after a power loss.
 fn write_batch(
     wal: &mut Wal,
     dir: &Path,
     batch: &[u8],
     rotations: &[(usize, u64)],
+    sync: bool,
 ) -> std::io::Result<()> {
+    let write = |wal: &mut Wal, bytes: &[u8]| {
+        wal.append_encoded(bytes)?;
+        if sync { wal.file().sync_data() } else { Ok(()) }
+    };
     let mut start = 0;
     for &(end, first) in rotations {
-        wal.append_encoded(&batch[start..end])?;
-        wal.file().sync_data()?;
-        *wal = Wal::create(&segment_path(dir, first), true)?;
+        write(wal, &batch[start..end])?;
+        *wal = Wal::create(&segment_path(dir, first), sync)?;
         start = end;
     }
     if start < batch.len() {
-        wal.append_encoded(&batch[start..])?;
-        wal.file().sync_data()?;
+        write(wal, &batch[start..])?;
     }
     Ok(())
 }
@@ -924,11 +1000,122 @@ mod tests {
         );
     }
 
+    /// A snapshot may hold writes that are newer than its starting point, so it
+    /// must not appear on disk before the log has them.
+    #[test]
+    fn snapshot_waits_for_the_log() {
+        let dir = TempDir::new("engine-wait");
+        let slow = FsyncPolicy::Batch(Duration::from_millis(300));
+        let (db, _) = Engine::open(dir.path(), manual(slow)).unwrap();
+        let seq = db.set(b("a"), b("1"), None).unwrap();
+        db.snapshot().unwrap().unwrap();
+        assert!(db.core.durable.borrow().seq >= seq);
+    }
+
+    /// Stop right after one snapshot taken during writes. (A later snapshot
+    /// would contain, and so hide, anything this one lost.) Every key is
+    /// written once, so no later write can hide a loss either.
+    #[test]
+    fn writes_during_a_snapshot_are_not_lost() {
+        for _ in 0..10 {
+            let dir = TempDir::new("engine-during");
+            let (db, _) = Engine::open(dir.path(), manual(FsyncPolicy::Never)).unwrap();
+            for i in 0..20_000 {
+                db.set(b(&format!("old{i}")), b("v"), None).unwrap();
+            }
+            let done = AtomicBool::new(false);
+            let written: Vec<u64> = thread::scope(|s| {
+                let writers: Vec<_> = (0..4)
+                    .map(|t| {
+                        let (db, done) = (&db, &done);
+                        s.spawn(move || {
+                            let mut n = 0;
+                            while !done.load(Ordering::Acquire) {
+                                db.set(b(&format!("{t}:{n}")), b("v"), None).unwrap();
+                                n += 1;
+                            }
+                            n
+                        })
+                    })
+                    .collect();
+                thread::sleep(Duration::from_millis(2));
+                db.snapshot().unwrap().unwrap();
+                done.store(true, Ordering::Release);
+                writers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            drop(db);
+            let (db, _) = Engine::open(dir.path(), manual(FsyncPolicy::Never)).unwrap();
+            for (t, &count) in written.iter().enumerate() {
+                let lost = (0..count).find(|n| !db.contains(format!("{t}:{n}").as_bytes()));
+                assert_eq!(lost, None, "writer {t} lost a write");
+            }
+            assert_eq!(db.len() as u64, 20_000 + written.iter().sum::<u64>());
+        }
+    }
+
+    /// Snapshots copy the shards one by one while writes go on, so they hold a
+    /// mix of moments. Recovery must still end in the exact final state.
+    #[test]
+    fn snapshots_during_concurrent_writes_recover_exactly() {
+        for policy in [FsyncPolicy::Always, FsyncPolicy::Never] {
+            let dir = TempDir::new("engine-fuzzy");
+            let (db, _) = Engine::open(dir.path(), manual(policy)).unwrap();
+            let key = |i: u64| b(&format!("k{}", i % 300));
+            let far = now_ms() + 1_000_000;
+            let done = AtomicBool::new(false);
+            thread::scope(|s| {
+                let writers: Vec<_> = (0..4u64)
+                    .map(|t| {
+                        let db = &db;
+                        s.spawn(move || {
+                            for i in 0..5_000 {
+                                let n = i * 7 + t;
+                                match i % 5 {
+                                    // Across shards, in clashing orders.
+                                    0 => drop(db.del(&[key(n), key(n * 31), key(n + 1)]).unwrap()),
+                                    1 => drop(db.expire(&key(n * 3), far + n).unwrap()),
+                                    _ => {
+                                        db.set(key(n), b(&format!("{t}:{i}")), None).unwrap();
+                                    }
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                let snapshots = s.spawn(|| {
+                    let mut taken = 0;
+                    while !done.load(Ordering::Acquire) {
+                        taken += usize::from(db.snapshot().unwrap().is_some());
+                    }
+                    taken
+                });
+                writers.into_iter().for_each(|w| w.join().unwrap());
+                done.store(true, Ordering::Release);
+                assert!(snapshots.join().unwrap() > 0);
+            });
+            let contents = |db: &Engine| -> Vec<_> {
+                (0..300)
+                    .map(|i| (db.get(&key(i)), db.expiry(&key(i))))
+                    .collect()
+            };
+            let before = contents(&db);
+            drop(db);
+            // Reopening with another shard count must not matter either.
+            let options = Options {
+                shards: 3,
+                ..manual(policy)
+            };
+            let (db, stats) = Engine::open(dir.path(), options).unwrap();
+            assert!(stats.snapshot_keys > 0);
+            assert_eq!(contents(&db), before, "{policy:?}");
+        }
+    }
+
     /// Automatic snapshots off, so tests take them exactly where they want.
     fn manual(fsync: FsyncPolicy) -> Options {
         Options {
-            fsync,
             snapshot_log_bytes: None,
+            ..fsync.into()
         }
     }
 
@@ -978,8 +1165,8 @@ mod tests {
     fn snapshots_start_by_themselves() {
         let dir = TempDir::new("engine-autosnap");
         let options = Options {
-            fsync: FsyncPolicy::Never,
             snapshot_log_bytes: Some(1000),
+            ..FsyncPolicy::Never.into()
         };
         let (db, _) = Engine::open(dir.path(), options).unwrap();
         let started = Instant::now();

@@ -15,6 +15,8 @@ pub mod wal;
 #[cfg(test)]
 mod testutil;
 
-pub use engine::{Engine, EngineError, FsyncPolicy, Options, RecoveryStats, SnapshotStats, now_ms};
+pub use engine::{
+    DEFAULT_SHARDS, Engine, EngineError, FsyncPolicy, Options, RecoveryStats, SnapshotStats, now_ms,
+};
 pub use error::{Error, Result};
 pub use store::{MemStore, Store};
