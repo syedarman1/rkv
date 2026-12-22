@@ -202,3 +202,79 @@ group, and the old design was checked to do exactly one fsync per write
 old design read 1.7 ms p50, and re-measuring in another session gave 2.96 ms.
 That was drift in the SSD's flush time between sessions, which is why the A/B
 above was run back to back.
+
+## M3: snapshots (2026-12-21)
+
+```sh
+scripts/bench_snapshots.sh mac 5
+scripts/bench_snapshots.sh linux-docker 9   # inside the container, as above
+```
+
+1,000,000 keys, 11-byte keys and 100-byte values, engine only (no network).
+Raw output: `bench/results/snapshots-*`.
+
+### Restart time at 1M keys
+
+Median of 5 (mac) or 9 (linux-docker) opens, each in a new process.
+
+| What is on disk | Size | mac | linux-docker |
+|---|---:|---:|---:|
+| Log only, each key written once | 136 MB | 208 ms | 347 ms |
+| Log only, each key written 5 times | 680 MB | 1,129 ms | 1,457 ms |
+| Snapshot, empty log | 120 MB | **121 ms** | **242 ms** |
+| Snapshot + 1M more writes in the log | 256 MB | 460 ms | 678 ms |
+
+**What this shows.** A log grows with every write; a snapshot only with the
+number of keys. After 5 writes per key, a snapshot makes restarts 9.3x faster
+on the Mac and 6.0x on Linux, and the gap keeps growing with more writes. With
+one write per key it is only 1.7x and 1.4x. The last row is close to the worst
+case with default settings at this size, where a restart comes just before the
+next snapshot: 2.5x and 2.1x faster than the 5-write log.
+
+**What limits it.** The files were already in the OS page cache, so this is CPU
+time: checking CRCs, allocating, filling the map. After a reboot the disk read
+comes on top, and the smaller file should help there too (not measured).
+
+### What a snapshot costs writers
+
+One thread sends about 20,000 SETs a second while snapshots run.
+
+| | mac | linux-docker |
+|---|---:|---:|
+| Writers blocked, first snapshot after a restart | 29.0–30.2 ms | 43.6–44.6 ms |
+| Writers blocked, later snapshots | 8.2–10.3 ms | 11.3–26.4 ms |
+| Whole snapshot, `never` | 73–103 ms | 104–323 ms |
+| Whole snapshot, `always` | 224–351 ms | 96–145 ms |
+
+- **The pause** is the time to copy 1M key and value handles under the lock. It
+  grows with the number of keys. The first one after a restart is slower,
+  probably because `Bytes` allocates its shared counter on the first copy.
+- **`never` also feels the disk.** It writes to the log file directly, so it can
+  stall while the snapshot is being written: p99.9 on the Mac went from 31 µs to
+  2.0–3.1 ms. `always` stayed under 6 µs, because a SET there only copies into
+  memory.
+- **Not included:** the `always` figures time the SET itself, not the wait for
+  its fsync. That fsync shares the disk with the snapshot, so acknowledgements
+  can be slower during one (not measured).
+
+Two runs were thrown away and repeated. On the Mac, a macOS file-sync process
+was using 173% CPU and even the phase without a snapshot had 27 ms stalls. On
+Linux, one row ranged from 880 to 2,372 ms; the repeat gave 666–725 ms. Load
+averages were still high during the runs kept.
+
+### Crash test with snapshots
+
+Same harness as M2, now with a snapshot after every 2 KB of log and with
+expiries checked. Tests ran side by side, so write counts can't be compared
+with M2.
+
+| Machine | fsync | Runs | Killed mid-snapshot | Acknowledged writes | Lost |
+|---|---|---:|---:|---:|---:|
+| mac | always | 200 | 13 | 24,729 | **0** |
+| mac | batch | 200 | 13 | 18,151 | **0** |
+| mac | never | 200 | 64 | 128,440 | **0** |
+| linux-docker | always | 200 | 9 | 138,182 | **0** |
+| linux-docker | never | 200 | 92 | 3,429,037 | **0** |
+
+A copy broken on purpose, deleting the log before the new snapshot was safe,
+failed. As in M2, this tests process crashes, not power loss.

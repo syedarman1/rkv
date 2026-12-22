@@ -1,0 +1,21 @@
+fsync,phase,sets,p50_us,p99_us,p99.9_us,max_ms,lock_held_ms,snapshot_ms
+never,no snapshot,39630,0.8,8.4,30.5,1.4,,
+never,snapshot 1,2059,0.8,6.1,17.1,44.7,44.6,143
+never,snapshot 2,2648,0.8,7.1,3037.2,11.9,11.8,146
+never,snapshot 3,4613,1.0,40.1,246.9,12.4,12.4,253
+never,snapshot 4,3710,2.3,100.0,2258.9,26.5,26.4,323
+never,snapshot 5,2712,1.0,22.4,822.3,16.1,16.1,156
+never,snapshot 6,2592,0.9,16.7,47.6,14.9,14.9,152
+never,snapshot 7,2574,0.8,5.6,1863.7,12.5,12.5,145
+never,snapshot 8,2658,0.9,9.5,30.5,11.6,11.6,145
+never,snapshot 9,1855,0.9,8.7,3401.7,12.0,11.9,104
+always,no snapshot,39916,0.6,1.4,3.5,0.0,,
+always,snapshot 1,2108,0.7,3.8,30.8,43.6,43.6,145
+always,snapshot 2,2316,0.7,7.1,23.9,13.3,13.3,126
+always,snapshot 3,1825,0.7,3.9,19.8,12.0,12.0,99
+always,snapshot 4,2219,0.7,4.0,21.8,12.1,12.1,119
+always,snapshot 5,1795,0.7,3.3,12.5,11.9,11.9,98
+always,snapshot 6,2007,0.7,2.1,15.0,11.4,11.4,108
+always,snapshot 7,1780,0.7,3.0,22.1,11.3,11.3,96
+always,snapshot 8,2097,0.8,4.3,91.6,11.5,11.5,112
+always,snapshot 9,1989,0.8,6.7,195.3,12.6,12.6,108

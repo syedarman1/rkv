@@ -12,3 +12,11 @@ crash test: fsync=always runs=200 acknowledged_writes=458193 lost=0 elapsed=44.6
 ## Harness self-check (mac): a deliberately broken WAL that drops SET records
 ## fails on the first run:
 run 0: client 0 lost data (acked 6373 ops, in flight: true, kill after 335ms)
+
+# M3 (2026-12-21): snapshots every 2000 bytes of log, expiries checked
+# The policies ran side by side, so write counts are not comparable with M2.
+mac:          crash test: fsync=always runs=200 acknowledged_writes=24729 lost=0 restarts_from_snapshot=157 killed_mid_snapshot=13 elapsed=54.7s
+mac:          crash test: fsync=batch runs=200 acknowledged_writes=18151 lost=0 restarts_from_snapshot=127 killed_mid_snapshot=13 elapsed=53.9s
+mac:          crash test: fsync=never runs=200 acknowledged_writes=128440 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=64 elapsed=56.2s
+linux-docker: crash test: fsync=always runs=200 acknowledged_writes=138182 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=9 elapsed=49.7s
+linux-docker: crash test: fsync=never runs=200 acknowledged_writes=3429037 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=92 elapsed=46.6s

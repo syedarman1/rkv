@@ -1,0 +1,5 @@
+case,snapshot_keys,log_records,keys,disk_mb,open_ms_median,min,max
+log only (1 writes/key),0,1000000,1000000,136.0,208,194,210
+log only (5 writes/key),0,5000000,1000000,680.0,1129,1112,1213
+snapshot, empty log,1000000,0,1000000,120.0,121,119,127
+snapshot + 1 write/key of log,1000000,1000000,1000000,256.0,460,456,469
