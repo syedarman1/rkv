@@ -3,8 +3,10 @@
 //!
 //! Each run:
 //! 1. Start the real `rkv-server` binary on a fresh data dir.
-//! 2. Several client threads each run their own numbered sequence of SETs and
-//!    DELs over a small set of keys (so keys get overwritten and deleted).
+//! 2. Several client threads each run their own numbered sequence of SETs
+//!    (some with an expiry), EXPIREs and DELs over a small set of keys. The
+//!    server snapshots after every few KB of log, so kills land before,
+//!    during and after snapshots.
 //!    Each client records the number of its last *acknowledged* op.
 //! 3. After a random delay, SIGKILL the server. No shutdown hook runs, and
 //!    no buffers are flushed.
@@ -12,11 +14,13 @@
 //! 5. For each client, the recovered keys must equal the state after its
 //!    last acknowledged op, or after one more op (a write the server may
 //!    have logged but never got to acknowledge). Anything else, such as a
-//!    lost ack, a resurrected delete or a phantom key, fails the test.
+//!    lost ack, a resurrected delete, a wrong expiry or a phantom key, fails
+//!    the test.
 //!
 //! Settings (env):
 //!   CRASH_RUNS   number of kill/restart cycles (default 10; RESULTS.md uses 200)
 //!   CRASH_FSYNC  always | batch | never  (default always)
+//!   CRASH_SNAPSHOT_BYTES  log size that triggers a snapshot (default 2000)
 //!
 //! Run: `CRASH_RUNS=200 cargo test --release -p rkv-server --test crash -- --nocapture`
 
@@ -33,24 +37,48 @@ use std::time::{Duration, Instant};
 const CLIENTS: usize = 4;
 const KEYS_PER_CLIENT: u64 = 20;
 
-/// The op a client performs at step `n`: mostly SETs, every 5th a DEL.
-fn op(client: usize, n: u64) -> (String, Option<String>) {
+/// Expiries far longer than a run: this checks that they are remembered.
+const SET_EX: &str = "5000";
+const EXPIRE: &str = "9000";
+
+/// The op a client performs at step `n`: mostly SETs, some with an expiry,
+/// every 5th a DEL and every 7th an EXPIRE.
+fn op(client: usize, n: u64) -> Vec<String> {
     let key = format!("c{client}:k{}", n % KEYS_PER_CLIENT);
-    if n % 5 == 4 {
-        (key, None)
+    let value = format!("v{n}");
+    let parts: &[&str] = if n % 5 == 4 {
+        &["DEL", &key]
+    } else if n % 7 == 6 {
+        &["EXPIRE", &key, EXPIRE]
+    } else if n % 3 == 2 {
+        &["SET", &key, &value, "EX", SET_EX]
     } else {
-        (key, Some(format!("v{n}")))
-    }
+        &["SET", &key, &value]
+    };
+    parts.iter().map(|p| p.to_string()).collect()
 }
 
+/// Key -> (value, the expiry it was given).
+type State = HashMap<String, (String, Option<&'static str>)>;
+
 /// Client `client`'s keys after ops `0..count`.
-fn expected_state(client: usize, count: u64) -> HashMap<String, String> {
-    let mut state = HashMap::new();
+fn expected_state(client: usize, count: u64) -> State {
+    let mut state = State::new();
     for n in 0..count {
-        match op(client, n) {
-            (key, Some(value)) => state.insert(key, value),
-            (key, None) => state.remove(&key),
-        };
+        let op = op(client, n);
+        let key = op[1].clone();
+        match op[0].as_str() {
+            "SET" => {
+                let ttl = (op.len() > 3).then_some(SET_EX);
+                state.insert(key, (op[2].clone(), ttl));
+            }
+            "DEL" => drop(state.remove(&key)),
+            _ => {
+                if let Some((_, ttl)) = state.get_mut(&key) {
+                    *ttl = Some(EXPIRE);
+                }
+            }
+        }
     }
     state
 }
@@ -73,9 +101,9 @@ impl Conn {
         })
     }
 
-    fn send(&mut self, parts: &[&str]) -> std::io::Result<()> {
+    fn send(&mut self, parts: &[impl AsRef<str>]) -> std::io::Result<()> {
         let mut out = format!("*{}\r\n", parts.len());
-        for p in parts {
+        for p in parts.iter().map(AsRef::as_ref) {
             out.push_str(&format!("${}\r\n{p}\r\n", p.len()));
         }
         self.writer.write_all(out.as_bytes())
@@ -104,12 +132,28 @@ impl Conn {
     }
 }
 
+/// Which of the test's expiries a key has, judged by its remaining time.
+fn get_ttl(conn: &mut Conn, key: &str) -> Option<&'static str> {
+    conn.send(&["TTL", key]).unwrap();
+    match conn.line().unwrap()[1..].parse::<i64>().unwrap() {
+        -1 => None,
+        4900..=5000 => Some(SET_EX),
+        8900..=9000 => Some(EXPIRE),
+        ttl => panic!("{key} has an impossible TTL {ttl}"),
+    }
+}
+
 // ----- server process ----------------------------------------------------
+
+fn snapshot_bytes() -> String {
+    std::env::var("CRASH_SNAPSHOT_BYTES").unwrap_or_else(|_| "2000".into())
+}
 
 fn start_server(dir: &Path, fsync: &str) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rkv-server"))
         .args(["--addr", "127.0.0.1:0", "--fsync", fsync, "--data-dir"])
         .arg(dir)
+        .args(["--snapshot-log-bytes", &snapshot_bytes()])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -139,11 +183,7 @@ fn writer(addr: String, client: usize, stop: Arc<AtomicBool>) -> ClientResult {
     let mut conn = Conn::connect(&addr).expect("connect writer");
     let mut acked = 0;
     while !stop.load(Ordering::Relaxed) {
-        let (key, value) = op(client, acked);
-        let sent = match &value {
-            Some(v) => conn.send(&["SET", &key, v]),
-            None => conn.send(&["DEL", &key]),
-        };
+        let sent = conn.send(&op(client, acked));
         if sent.is_err() {
             return ClientResult {
                 acked,
@@ -167,8 +207,17 @@ fn writer(addr: String, client: usize, stop: Arc<AtomicBool>) -> ClientResult {
     }
 }
 
-/// Returns the total number of acknowledged writes in this run.
-fn one_run(run: usize, dir: &Path, fsync: &str) -> u64 {
+/// What one run did, to show the kills landed where they should.
+#[derive(Default)]
+struct RunResult {
+    acked: u64,
+    /// Restarted from a snapshot.
+    had_snapshot: bool,
+    /// Killed while a snapshot file was being written.
+    mid_snapshot: bool,
+}
+
+fn one_run(run: usize, dir: &Path, fsync: &str) -> RunResult {
     let _ = std::fs::remove_dir_all(dir);
     let (mut server, addr) = start_server(dir, fsync);
 
@@ -187,15 +236,22 @@ fn one_run(run: usize, dir: &Path, fsync: &str) -> u64 {
     stop.store(true, Ordering::Relaxed);
     let results: Vec<ClientResult> = writers.into_iter().map(|w| w.join().unwrap()).collect();
 
+    let files: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+
     // Restart and verify.
     let (mut server, addr) = start_server(dir, fsync);
     let mut conn = Conn::connect(&addr).expect("connect verifier");
     let mut total_keys = 0;
     for (client, result) in results.iter().enumerate() {
-        let got: HashMap<String, String> = (0..KEYS_PER_CLIENT)
+        let got: State = (0..KEYS_PER_CLIENT)
             .filter_map(|k| {
                 let key = format!("c{client}:k{k}");
-                conn.get(&key).unwrap().map(|v| (key, v))
+                let value = conn.get(&key).unwrap()?;
+                let ttl = get_ttl(&mut conn, &key);
+                Some((key, (value, ttl)))
             })
             .collect();
         let exact = expected_state(client, result.acked);
@@ -218,7 +274,11 @@ fn one_run(run: usize, dir: &Path, fsync: &str) -> u64 {
     );
     server.kill().unwrap();
     server.wait().unwrap();
-    results.iter().map(|r| r.acked).sum()
+    RunResult {
+        acked: results.iter().map(|r| r.acked).sum(),
+        had_snapshot: files.iter().any(|f| f.ends_with(".snap")),
+        mid_snapshot: files.iter().any(|f| f.ends_with(".tmp")),
+    }
 }
 
 fn temp_dir() -> PathBuf {
@@ -234,13 +294,17 @@ fn kill_9_loses_no_acknowledged_writes() {
     let fsync = std::env::var("CRASH_FSYNC").unwrap_or_else(|_| "always".into());
     let dir = temp_dir();
     let started = Instant::now();
-    let mut acked_total = 0;
+    let (mut acked_total, mut had_snapshot, mut mid_snapshot) = (0, 0, 0);
     for run in 0..runs {
-        acked_total += one_run(run, &dir, &fsync);
+        let result = one_run(run, &dir, &fsync);
+        acked_total += result.acked;
+        had_snapshot += usize::from(result.had_snapshot);
+        mid_snapshot += usize::from(result.mid_snapshot);
     }
     let _ = std::fs::remove_dir_all(&dir);
     println!(
-        "crash test: fsync={fsync} runs={runs} acknowledged_writes={acked_total} lost=0 elapsed={:.1}s",
+        "crash test: fsync={fsync} runs={runs} acknowledged_writes={acked_total} lost=0 \
+         restarts_from_snapshot={had_snapshot} killed_mid_snapshot={mid_snapshot} elapsed={:.1}s",
         started.elapsed().as_secs_f64()
     );
 }

@@ -1,15 +1,19 @@
 //! Turning frames into commands, and running them against the store.
 
 use bytes::Bytes;
-use rkv_core::Engine;
+use rkv_core::{Engine, now_ms};
 
-use crate::resp::Frame;
+use crate::resp::{Frame, parse_int};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Ping(Option<Bytes>),
     Get(Bytes),
-    Set(Bytes, Bytes),
+    /// Key, value, and seconds to live if `EX` was given.
+    Set(Bytes, Bytes, Option<u64>),
+    /// Key and seconds from now; zero or less deletes the key.
+    Expire(Bytes, i64),
+    Ttl(Bytes),
     Del(Vec<Bytes>),
     Exists(Vec<Bytes>),
     DbSize,
@@ -65,9 +69,38 @@ impl Command {
             }
         } else if is("SET") {
             match args.as_slice() {
-                [key, value] => Command::Set(key.clone(), value.clone()),
-                // EX/PX/NX/XX options arrive in M3.
+                [key, value] => Command::Set(key.clone(), value.clone(), None),
+                [key, value, opt, secs] if opt.eq_ignore_ascii_case(b"EX") => {
+                    let secs = u64::try_from(int(secs)?)
+                        .ok()
+                        .filter(|&s| s > 0 && expire_at(s).is_some())
+                        .ok_or_else(|| invalid_expire("set"))?;
+                    Command::Set(key.clone(), value.clone(), Some(secs))
+                }
+                // PX, NX, XX and the rest are not supported.
                 [_, _, ..] => return Err(Frame::error("ERR syntax error")),
+                _ => return Err(arity_err()),
+            }
+        } else if is("EXPIRE") {
+            match args.as_slice() {
+                [key, secs] => {
+                    let secs = int(secs)?;
+                    let out_of_range = match u64::try_from(secs) {
+                        Ok(secs) => expire_at(secs).is_none(),
+                        Err(_) => secs.checked_mul(1000).is_none(),
+                    };
+                    if out_of_range {
+                        return Err(invalid_expire("expire"));
+                    }
+                    Command::Expire(key.clone(), secs)
+                }
+                // Redis's NX/XX/GT/LT flags are not supported.
+                [_, _, ..] => return Err(Frame::error("ERR syntax error")),
+                _ => return Err(arity_err()),
+            }
+        } else if is("TTL") {
+            match args.as_slice() {
+                [key] => Command::Ttl(key.clone()),
                 _ => return Err(arity_err()),
             }
         } else if is("DEL") {
@@ -109,7 +142,7 @@ impl Command {
                 Some(value) => (Frame::Bulk(value), None),
                 None => (Frame::Null, None),
             },
-            Command::Set(key, value) => {
+            Command::Set(key, value, secs) => {
                 // Copy key and value out of the connection's read buffer.
                 // The parser's `Bytes` point into that buffer, and storing
                 // them would keep the whole buffer (kilobytes) alive for as
@@ -117,10 +150,29 @@ impl Command {
                 // write is far cheaper than that memory overhead.
                 let key = Bytes::copy_from_slice(&key);
                 let value = Bytes::copy_from_slice(&value);
-                match engine.set(key, value) {
+                match engine.set(key, value, secs.and_then(expire_at)) {
                     Ok(seq) => (Frame::ok(), Some(seq)),
                     Err(e) => (Frame::error(format!("ERR {e}")), None),
                 }
+            }
+            Command::Expire(key, secs) => {
+                let at = match u64::try_from(secs) {
+                    Ok(secs) => expire_at(secs).unwrap_or(u64::MAX),
+                    Err(_) => 0, // negative: already in the past
+                };
+                match engine.expire(&key, at) {
+                    Ok(seq) => (Frame::Integer(seq.is_some().into()), seq),
+                    Err(e) => (Frame::error(format!("ERR {e}")), None),
+                }
+            }
+            Command::Ttl(key) => {
+                let reply = match engine.expiry(&key) {
+                    None => -2,
+                    Some(None) => -1,
+                    // Rounded to the nearest second, as Redis does.
+                    Some(Some(at)) => (at.saturating_sub(now_ms()) + 500) as i64 / 1000,
+                };
+                (Frame::Integer(reply), None)
             }
             Command::Del(keys) => match engine.del(&keys) {
                 Ok((n, seq)) => (Frame::Integer(n as i64), seq),
@@ -134,6 +186,20 @@ impl Command {
             Command::DbSize => (Frame::Integer(engine.len() as i64), None),
         }
     }
+}
+
+/// Seconds from now as an absolute time, or `None` if it is out of range.
+fn expire_at(secs: u64) -> Option<u64> {
+    let at = secs.checked_mul(1000)?.checked_add(now_ms())?;
+    (at <= i64::MAX as u64).then_some(at)
+}
+
+fn invalid_expire(command: &str) -> Frame {
+    Frame::error(format!("ERR invalid expire time in '{command}' command"))
+}
+
+fn int(arg: &[u8]) -> Result<i64, Frame> {
+    parse_int(arg).map_err(|_| Frame::error("ERR value is not an integer or out of range"))
 }
 
 fn unknown_command(name: &[u8], args: &[Bytes]) -> Frame {
@@ -207,6 +273,34 @@ mod tests {
     }
 
     #[test]
+    fn expiry_commands() {
+        let db = TestDb::new("expiry");
+        let int = Frame::Integer;
+        assert_eq!(run(&db, &["TTL", "k"]), int(-2));
+        assert_eq!(run(&db, &["EXPIRE", "k", "10"]), int(0));
+        assert_eq!(run(&db, &["SET", "k", "v", "ex", "100"]), Frame::ok());
+        assert_eq!(run(&db, &["TTL", "k"]), int(100));
+        assert_eq!(run(&db, &["SET", "k", "v"]), Frame::ok());
+        assert_eq!(run(&db, &["TTL", "k"]), int(-1), "plain SET clears it");
+        assert_eq!(run(&db, &["EXPIRE", "k", "50"]), int(1));
+        assert_eq!(run(&db, &["TTL", "k"]), int(50));
+        assert_eq!(run(&db, &["EXPIRE", "k", "-1"]), int(1));
+        assert_eq!(run(&db, &["EXISTS", "k"]), int(0));
+
+        let not_int = Frame::error("ERR value is not an integer or out of range");
+        let bad_set = Frame::error("ERR invalid expire time in 'set' command");
+        let bad_expire = Frame::error("ERR invalid expire time in 'expire' command");
+        let max = i64::MAX.to_string();
+        assert_eq!(run(&db, &["SET", "k", "v", "EX", "x"]), not_int);
+        assert_eq!(run(&db, &["SET", "k", "v", "EX", "0"]), bad_set);
+        assert_eq!(run(&db, &["SET", "k", "v", "EX", &max]), bad_set);
+        assert_eq!(run(&db, &["EXPIRE", "k", &max]), bad_expire);
+        let min = i64::MIN.to_string();
+        assert_eq!(run(&db, &["EXPIRE", "k", &min]), bad_expire);
+        assert_eq!(run(&db, &["GET", "k"]), Frame::Null, "nothing was set");
+    }
+
+    #[test]
     fn only_changing_writes_return_a_sequence_number() {
         let db = TestDb::new("seq");
         let exec = |parts: &[&str]| {
@@ -233,7 +327,7 @@ mod tests {
             Frame::error("ERR wrong number of arguments for 'del' command")
         );
         assert_eq!(
-            run(&db, &["SET", "k", "v", "EX", "10"]),
+            run(&db, &["SET", "k", "v", "NX"]),
             Frame::error("ERR syntax error")
         );
         assert_eq!(
@@ -254,7 +348,7 @@ mod tests {
         let db = TestDb::new("copy");
         let big = Bytes::from(vec![b'x'; 4096]);
         let value = big.slice(0..3); // like a parsed value inside a read buffer
-        Command::Set(Bytes::from_static(b"k"), value.clone()).execute(&db.engine);
+        Command::Set(Bytes::from_static(b"k"), value.clone(), None).execute(&db.engine);
         let stored = db.engine.get(b"k").unwrap();
         assert_eq!(stored, value);
         assert_ne!(stored.as_ptr(), value.as_ptr(), "value must be copied");

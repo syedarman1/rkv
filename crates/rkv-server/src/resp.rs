@@ -285,7 +285,7 @@ fn inline_command(line: &Bytes) -> Option<Frame> {
 }
 
 /// Strict decimal: optional `-`, then 1-19 digits, no spaces or `+`.
-fn parse_int(s: &[u8]) -> Result<i64, ProtocolError> {
+pub(crate) fn parse_int(s: &[u8]) -> Result<i64, ProtocolError> {
     let (neg, digits) = match s.split_first() {
         Some((b'-', rest)) => (true, rest),
         _ => (false, s),

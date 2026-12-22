@@ -9,3 +9,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hdrhistogram.workspace = true
+rkv-core.workspace = true

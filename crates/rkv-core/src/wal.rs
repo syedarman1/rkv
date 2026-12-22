@@ -10,9 +10,18 @@
 //! file   = magic record*
 //! magic  = "RKVWAL" 0x00 0x01                      (8 bytes; last byte is the version)
 //! record = len:u32 crc:u32 body                   (little-endian)
-//! body   = seq:u64 op:u8 key_len:u32 key [val_len:u32 val]
-//!          op 1 = SET (has a value), op 2 = DEL (no value)
+//! body   = seq:u64 op:u8 key_len:u32 key ...
+//!          op 1 = SET     ... val_len:u32 val
+//!          op 2 = DEL
+//!          op 3 = SET EX  ... val_len:u32 val expire_at:u64
+//!          op 4 = EXPIRE  ... expire_at:u64
 //! ```
+//!
+//! `expire_at` is an absolute time (Unix milliseconds), not "seconds from
+//! now", so a replay hours later gives the same expiry.
+//!
+//! The log is a series of segment files; see `snapshot.rs` for how they are
+//! named, closed and deleted.
 //!
 //! `len` is the length of `body`; `crc` is CRC-32 of `body`. Sequence numbers
 //! go up by exactly one per record; replication (M5) streams the log by them.
@@ -46,15 +55,27 @@ const HEADER_LEN: usize = 8; // len:u32 + crc:u32
 const MIN_BODY_LEN: usize = 8 + 1 + 4; // seq + op + key_len
 /// Largest value we accept, matching the protocol's 512 MiB bulk limit.
 pub const MAX_VALUE_LEN: usize = 512 * 1024 * 1024;
-const MAX_BODY_LEN: usize = MIN_BODY_LEN + MAX_KEY_LEN + 4 + MAX_VALUE_LEN;
+const MAX_BODY_LEN: usize = MIN_BODY_LEN + MAX_KEY_LEN + 4 + MAX_VALUE_LEN + 8;
 
 const OP_SET: u8 = 1;
 const OP_DEL: u8 = 2;
+const OP_SET_EX: u8 = 3;
+const OP_EXPIRE: u8 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    Set { key: Bytes, value: Bytes },
-    Del { key: Bytes },
+    Set {
+        key: Bytes,
+        value: Bytes,
+        expire_at: Option<u64>,
+    },
+    Del {
+        key: Bytes,
+    },
+    Expire {
+        key: Bytes,
+        at: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,10 +91,16 @@ pub enum WalError {
     #[error("{0} is not an rkv WAL (bad magic header)")]
     BadHeader(PathBuf),
     #[error(
-        "WAL is corrupt at byte {offset}: {reason}. This is not a torn final write, \
-         so rkv will not guess; inspect or restore the file"
+        "{} is corrupt at byte {offset}: {reason}. This is not a torn final write, \
+         so rkv will not guess; inspect or restore the file", file.display()
     )]
-    Corrupt { offset: u64, reason: &'static str },
+    Corrupt {
+        file: PathBuf,
+        offset: u64,
+        reason: &'static str,
+    },
+    #[error("{0} is in use by another rkv process")]
+    Locked(PathBuf),
 }
 
 impl Record {
@@ -83,14 +110,30 @@ impl Record {
         out.extend_from_slice(&[0; HEADER_LEN]); // len and crc, filled in below
         out.extend_from_slice(&self.seq.to_le_bytes());
         match &self.op {
-            Op::Set { key, value } => {
-                out.push(OP_SET);
+            Op::Set {
+                key,
+                value,
+                expire_at,
+            } => {
+                out.push(if expire_at.is_some() {
+                    OP_SET_EX
+                } else {
+                    OP_SET
+                });
                 put_bytes(out, key);
                 put_bytes(out, value);
+                if let Some(at) = expire_at {
+                    out.extend_from_slice(&at.to_le_bytes());
+                }
             }
             Op::Del { key } => {
                 out.push(OP_DEL);
                 put_bytes(out, key);
+            }
+            Op::Expire { key, at } => {
+                out.push(OP_EXPIRE);
+                put_bytes(out, key);
+                out.extend_from_slice(&at.to_le_bytes());
             }
         }
         let body = &out[start + HEADER_LEN..];
@@ -101,7 +144,7 @@ impl Record {
     }
 }
 
-fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     let len = u32::try_from(b.len()).expect("key/value length fits in u32");
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(b);
@@ -111,12 +154,22 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 /// not a record we know how to read.
 fn decode_body(body: &[u8]) -> Option<Record> {
     let mut r = body;
-    let seq = u64::from_le_bytes(take(&mut r, 8)?.try_into().ok()?);
+    let seq = take_u64(&mut r)?;
     let op = take(&mut r, 1)?[0];
     let op = match op {
         OP_SET => Op::Set {
             key: take_bytes(&mut r)?,
             value: take_bytes(&mut r)?,
+            expire_at: None,
+        },
+        OP_SET_EX => Op::Set {
+            key: take_bytes(&mut r)?,
+            value: take_bytes(&mut r)?,
+            expire_at: Some(take_u64(&mut r)?),
+        },
+        OP_EXPIRE => Op::Expire {
+            key: take_bytes(&mut r)?,
+            at: take_u64(&mut r)?,
         },
         OP_DEL => Op::Del {
             key: take_bytes(&mut r)?,
@@ -126,7 +179,11 @@ fn decode_body(body: &[u8]) -> Option<Record> {
     r.is_empty().then_some(Record { seq, op })
 }
 
-fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+pub(crate) fn take_u64(r: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(take(r, 8)?.try_into().ok()?))
+}
+
+pub(crate) fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     if r.len() < n {
         return None;
     }
@@ -137,7 +194,7 @@ fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
 
 /// A length-prefixed byte string. Copied into its own allocation: a slice of
 /// the file buffer would keep the whole log's bytes alive in memory.
-fn take_bytes(r: &mut &[u8]) -> Option<Bytes> {
+pub(crate) fn take_bytes(r: &mut &[u8]) -> Option<Bytes> {
     let len = u32::from_le_bytes(take(r, 4)?.try_into().ok()?) as usize;
     take(r, len).map(Bytes::copy_from_slice)
 }
@@ -153,18 +210,19 @@ pub struct Recovered {
 }
 
 /// Parse the records section of a log (everything after the magic header),
-/// applying the recovery rules in the module docs. `base` is the file offset
-/// of `data[0]`, used only in error messages.
-pub fn read_log(data: &[u8], base: u64) -> Result<Recovered, WalError> {
+/// applying the recovery rules in the module docs. The first record must have
+/// sequence number `first_seq`. `file` is only for error messages.
+pub fn read_log(data: &[u8], first_seq: u64, file: &Path) -> Result<Recovered, WalError> {
     let mut pos = 0;
     let mut records = Vec::new();
-    let mut prev_seq: Option<u64> = None;
+    let mut next_seq = first_seq;
     let all_zero = |b: &[u8]| b.iter().all(|&x| x == 0);
 
     while pos < data.len() {
         let rest = &data[pos..];
         let corrupt = |reason| WalError::Corrupt {
-            offset: base + pos as u64,
+            file: file.to_path_buf(),
+            offset: (MAGIC.len() + pos) as u64,
             reason,
         };
         if rest.len() < HEADER_LEN {
@@ -190,12 +248,10 @@ pub fn read_log(data: &[u8], base: u64) -> Result<Recovered, WalError> {
             return Err(corrupt("checksum mismatch"));
         }
         let record = decode_body(body).ok_or_else(|| corrupt("unreadable record"))?;
-        if let Some(prev) = prev_seq
-            && record.seq != prev + 1
-        {
+        if record.seq != next_seq {
             return Err(corrupt("sequence numbers are not consecutive"));
         }
-        prev_seq = Some(record.seq);
+        next_seq += 1;
         records.push(record);
         pos += end;
     }
@@ -204,6 +260,24 @@ pub fn read_log(data: &[u8], base: u64) -> Result<Recovered, WalError> {
         valid_len: pos,
         discarded: data.len() - pos,
     })
+}
+
+/// Read a closed segment. Its last write finished long ago, so unlike in the
+/// live segment even a torn tail is corruption.
+pub fn read_closed(path: &Path, first_seq: u64) -> Result<Recovered, WalError> {
+    let data = std::fs::read(path)?;
+    let Some(records) = data.strip_prefix(MAGIC) else {
+        return Err(WalError::BadHeader(path.to_path_buf()));
+    };
+    let recovered = read_log(records, first_seq, path)?;
+    if recovered.discarded > 0 {
+        return Err(WalError::Corrupt {
+            file: path.to_path_buf(),
+            offset: (MAGIC.len() + recovered.valid_len) as u64,
+            reason: "a closed log segment ends mid-record",
+        });
+    }
+    Ok(recovered)
 }
 
 /// The open log file, positioned at its end, ready for appends.
@@ -217,10 +291,10 @@ pub struct Wal {
 }
 
 impl Wal {
-    /// Open (or create) the log at `path`, recover its records, and cut off
-    /// any torn tail on disk so new appends start right after the last good
-    /// record.
-    pub fn open(path: &Path) -> Result<(Wal, Recovered), WalError> {
+    /// Open (or create) the segment at `path`, whose first record is number
+    /// `first_seq`. Recovers its records and cuts off any torn tail on disk,
+    /// so new appends start right after the last good record.
+    pub fn open(path: &Path, first_seq: u64) -> Result<(Wal, Recovered), WalError> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -243,7 +317,7 @@ impl Wal {
             return Err(WalError::BadHeader(path.to_path_buf()));
         }
 
-        let recovered = read_log(&data[MAGIC.len()..], MAGIC.len() as u64)?;
+        let recovered = read_log(&data[MAGIC.len()..], first_seq, path)?;
         let end = (MAGIC.len() + recovered.valid_len) as u64;
         if recovered.discarded > 0 {
             warn!(
@@ -256,6 +330,18 @@ impl Wal {
         }
         file.seek(SeekFrom::Start(end))?;
         Ok((Wal::new(file), recovered))
+    }
+
+    /// Start a new, empty segment. With `durable`, returns only once the file
+    /// itself (its header and its directory entry) would survive a power loss.
+    pub fn create(path: &Path, durable: bool) -> io::Result<Wal> {
+        let mut file = File::create_new(path)?;
+        file.write_all(MAGIC)?;
+        if durable {
+            file.sync_all()?;
+            sync_parent_dir(path)?;
+        }
+        Ok(Wal::new(file))
     }
 
     fn new(file: File) -> Wal {
@@ -275,10 +361,12 @@ impl Wal {
     /// `Ok`, the bytes are in the OS page cache: they survive the *process*
     /// crashing (even `kill -9`), but not a power loss or kernel crash until
     /// they are fsynced.
-    pub fn flush(&mut self) -> io::Result<()> {
+    /// Returns how many bytes were written.
+    pub fn flush(&mut self) -> io::Result<u64> {
         let result = (&*self.file).write_all(&self.buf);
+        let len = self.buf.len() as u64;
         self.buf.clear();
-        result
+        result.map(|()| len)
     }
 
     /// Write bytes that were already encoded with [`Record::encode`].
@@ -295,7 +383,7 @@ impl Wal {
 /// Creating a file adds an entry to its directory, and that entry is only
 /// durable once the directory itself is fsynced. Without this, a crash right
 /// after creating the WAL can lose the whole file.
-fn sync_parent_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -314,6 +402,7 @@ mod tests {
             op: Op::Set {
                 key: Bytes::copy_from_slice(k.as_bytes()),
                 value: Bytes::copy_from_slice(v.as_bytes()),
+                expire_at: None,
             },
         }
     }
@@ -333,6 +422,21 @@ mod tests {
             set(2, "b", ""),
             del(3, "a"),
             set(4, "bin", "\0\r\n\u{ff}"),
+            Record {
+                seq: 5,
+                op: Op::Set {
+                    key: Bytes::from_static(b"ttl"),
+                    value: Bytes::from_static(b"x"),
+                    expire_at: Some(1_700_000_000_123),
+                },
+            },
+            Record {
+                seq: 6,
+                op: Op::Expire {
+                    key: Bytes::from_static(b"bin"),
+                    at: u64::MAX,
+                },
+            },
         ]
     }
 
@@ -347,7 +451,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let data = encode_all(&sample());
-        let got = read_log(&data, 0).unwrap();
+        let got = read_log(&data, 1, Path::new("test")).unwrap();
         assert_eq!(got.records, sample());
         assert_eq!(got.valid_len, data.len());
         assert_eq!(got.discarded, 0);
@@ -366,7 +470,7 @@ mod tests {
             boundaries.push(buf.len());
         }
         for cut in 0..=data.len() {
-            let got = read_log(&data[..cut], 0).unwrap();
+            let got = read_log(&data[..cut], 1, Path::new("test")).unwrap();
             let complete = boundaries.iter().filter(|&&b| b <= cut && b > 0).count();
             assert_eq!(got.records, records[..complete], "cut at {cut}");
             assert_eq!(got.valid_len, boundaries[complete]);
@@ -377,8 +481,8 @@ mod tests {
     fn zero_filled_tail_is_a_torn_write() {
         let mut data = encode_all(&sample());
         data.extend_from_slice(&[0; 100]);
-        let got = read_log(&data, 0).unwrap();
-        assert_eq!(got.records.len(), 4);
+        let got = read_log(&data, 1, Path::new("test")).unwrap();
+        assert_eq!(got.records.len(), 6);
         assert_eq!(got.discarded, 100);
     }
 
@@ -387,16 +491,18 @@ mod tests {
         let mut data = encode_all(&sample());
         let last = data.len() - 1;
         data[last] ^= 0xff;
-        let got = read_log(&data, 0).unwrap();
-        assert_eq!(got.records, sample()[..3]);
+        let got = read_log(&data, 1, Path::new("test")).unwrap();
+        assert_eq!(got.records, sample()[..5]);
     }
 
     #[test]
     fn bad_checksum_in_the_middle_is_corruption() {
         let mut data = encode_all(&sample());
         data[HEADER_LEN + 9] ^= 0xff; // inside the first record's body
-        match read_log(&data, 8) {
-            Err(WalError::Corrupt { offset: 8, reason }) => {
+        match read_log(&data, 1, Path::new("test")) {
+            Err(WalError::Corrupt {
+                offset: 8, reason, ..
+            }) => {
                 assert_eq!(reason, "checksum mismatch");
             }
             other => panic!("expected corruption at offset 8, got {other:?}"),
@@ -407,14 +513,17 @@ mod tests {
     fn garbage_length_in_the_middle_is_corruption() {
         let mut data = encode_all(&sample());
         data[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(read_log(&data, 0), Err(WalError::Corrupt { .. })));
+        assert!(matches!(
+            read_log(&data, 1, Path::new("test")),
+            Err(WalError::Corrupt { .. })
+        ));
     }
 
     #[test]
     fn sequence_gap_is_corruption() {
         let data = encode_all(&[set(1, "a", "1"), set(3, "b", "2")]);
         assert!(matches!(
-            read_log(&data, 0),
+            read_log(&data, 1, Path::new("test")),
             Err(WalError::Corrupt {
                 reason: "sequence numbers are not consecutive",
                 ..
@@ -427,7 +536,7 @@ mod tests {
         let dir = TempDir::new("wal");
         let path = dir.path().join("rkv.wal");
 
-        let (mut wal, rec) = Wal::open(&path).unwrap();
+        let (mut wal, rec) = Wal::open(&path, 1).unwrap();
         assert!(rec.records.is_empty());
         for r in sample() {
             wal.push(&r);
@@ -437,7 +546,7 @@ mod tests {
 
         // Simulate a torn write: append half a record.
         let mut half = Vec::new();
-        set(5, "torn", "xxxxxxxx").encode(&mut half);
+        set(7, "torn", "xxxxxxxx").encode(&mut half);
         half.truncate(half.len() / 2);
         let good_len = std::fs::metadata(&path).unwrap().len();
         OpenOptions::new()
@@ -447,18 +556,18 @@ mod tests {
             .write_all(&half)
             .unwrap();
 
-        let (mut wal, rec) = Wal::open(&path).unwrap();
+        let (mut wal, rec) = Wal::open(&path, 1).unwrap();
         assert_eq!(rec.records, sample());
         assert_eq!(rec.discarded, half.len());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
 
         // Appends continue right after the last good record.
-        wal.push(&set(5, "c", "3"));
+        wal.push(&set(7, "c", "3"));
         wal.flush().unwrap();
         drop(wal);
-        let (_, rec) = Wal::open(&path).unwrap();
-        assert_eq!(rec.records.len(), 5);
-        assert_eq!(rec.records[4], set(5, "c", "3"));
+        let (_, rec) = Wal::open(&path, 1).unwrap();
+        assert_eq!(rec.records.len(), 7);
+        assert_eq!(rec.records[6], set(7, "c", "3"));
     }
 
     #[test]
@@ -466,7 +575,7 @@ mod tests {
         let dir = TempDir::new("wal-magic");
         let path = dir.path().join("rkv.wal");
         std::fs::write(&path, &MAGIC[..3]).unwrap();
-        let (_, rec) = Wal::open(&path).unwrap();
+        let (_, rec) = Wal::open(&path, 1).unwrap();
         assert!(rec.records.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), MAGIC);
     }
@@ -476,6 +585,6 @@ mod tests {
         let dir = TempDir::new("wal-foreign");
         let path = dir.path().join("rkv.wal");
         std::fs::write(&path, b"definitely not a wal").unwrap();
-        assert!(matches!(Wal::open(&path), Err(WalError::BadHeader(_))));
+        assert!(matches!(Wal::open(&path, 1), Err(WalError::BadHeader(_))));
     }
 }

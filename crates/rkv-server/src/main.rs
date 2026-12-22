@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
-use rkv_core::{Engine, FsyncPolicy};
+use rkv_core::{Engine, FsyncPolicy, Options};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -18,7 +18,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:6380")]
     addr: String,
 
-    /// Directory for the write-ahead log.
+    /// Directory for the write-ahead log and snapshots.
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
 
@@ -29,6 +29,11 @@ struct Args {
     /// With `--fsync batch`: how long to collect writes before each fsync.
     #[arg(long, default_value_t = 5)]
     fsync_interval_ms: u64,
+
+    /// Snapshot once this many bytes of log have piled up (and the log is at
+    /// least as big as the last snapshot). 0 turns snapshots off.
+    #[arg(long, default_value_t = 64 << 20)]
+    snapshot_log_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -56,10 +61,15 @@ async fn main() -> anyhow::Result<()> {
         Fsync::Batch => FsyncPolicy::Batch(Duration::from_millis(args.fsync_interval_ms)),
         Fsync::Never => FsyncPolicy::Never,
     };
-    let (engine, stats) = Engine::open(&args.data_dir, policy)
+    let options = Options {
+        fsync: policy,
+        snapshot_log_bytes: (args.snapshot_log_bytes > 0).then_some(args.snapshot_log_bytes),
+    };
+    let (engine, stats) = Engine::open(&args.data_dir, options)
         .with_context(|| format!("opening data dir {}", args.data_dir.display()))?;
     tracing::info!(
-        records = stats.records,
+        snapshot_keys = stats.snapshot_keys,
+        log_records = stats.records,
         keys = stats.keys,
         last_seq = stats.last_seq,
         torn_bytes_discarded = stats.discarded_bytes,
