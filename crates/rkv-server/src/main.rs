@@ -8,6 +8,7 @@ use rkv_core::{Engine, FsyncPolicy, Options};
 use rkv_server::executor::Executor;
 use rkv_server::replication::{self, Status};
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -71,6 +72,10 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    // `docker stop` and systemd send SIGTERM. In a container we are process 1,
+    // where a signal without a handler is ignored, and Docker would wait ten
+    // seconds and then kill us.
+    let mut terminate = signal(SignalKind::terminate())?;
 
     let policy = match args.fsync {
         Fsync::Always => FsyncPolicy::Always,
@@ -122,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         res = rkv_server::serve(listener, executor, status) => res.context("server failed")?,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        _ = terminate.recv() => tracing::info!("shutting down"),
     }
     engine.shutdown(); // final fsync
     Ok(())

@@ -85,7 +85,7 @@ impl Server {
             // Tiny, so that log segments disappear all the time.
             .args(["--snapshot-log-bytes", "20000"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(leader) = leader {
             command.args(["--follower-of", leader]);
         }
@@ -94,8 +94,16 @@ impl Server {
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let addr = line.trim().strip_prefix("rkv listening on ");
-        let addr = addr.expect("the server started").to_string();
+        let Some(addr) = line.trim().strip_prefix("rkv listening on ") else {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            panic!("the server did not start: {}\n{log}", out.status);
+        };
+        let addr = addr.to_string();
+        // Keep reading its log, or the pipe fills up and blocks the server.
+        let mut log = child.stderr.take().unwrap();
+        thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
         Server { child, addr }
     }
 
@@ -256,6 +264,20 @@ fn follower_reconnects_when_the_leader_comes_back() {
     follower.catch_up(&leader);
     assert_eq!(follower.run("GET b"), "2");
     assert_eq!(follower.info("full_copies"), "0");
+}
+
+/// What `docker stop` does. `never` relies on it for its final fsync.
+#[test]
+fn sigterm_shuts_down_cleanly() {
+    let dir = TempDir::new();
+    let mut server = Server::start(&dir.0, ANY, None, "never");
+    server.run("SET a 1");
+    let pid = server.child.id().to_string();
+    let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(sent.success());
+    assert!(server.child.wait().unwrap().success(), "exited by itself");
+    let server = Server::start(&dir.0, ANY, None, "never");
+    assert_eq!(server.run("GET a"), "1");
 }
 
 // ----- random kills and failovers -----------------------------------------
