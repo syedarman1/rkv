@@ -15,7 +15,7 @@ A Cargo workspace with three crates:
 | `rkv-bench`  | binary  | load generator and latency histograms              |
 
 The engine has no networking code, and the server has no storage code. That
-split lets us test the engine without sockets and swap engines in M4.
+split lets us test the engine without sockets.
 `rkv-server` is a library plus a thin `main.rs`, so integration tests can start
 a real server on port 0 (any free port) inside the test process.
 
@@ -55,8 +55,8 @@ at the top level we only report errors; we don't branch on them.
 **Traits** (`Store`)
 
 A trait is an interface. The server will depend on `Store`, not on
-`MemStore`. In M4 we add a sharded store and a single-writer store behind the
-same trait and benchmark them against each other.
+`MemStore`. (M4 turned out not to need more stores: sharding is many
+`MemStore`s, each behind its own lock.)
 
 **Async and `Arc<Mutex<T>>`** (`rkv-server/src/lib.rs`)
 
@@ -365,7 +365,7 @@ snapshot fails (say, a full disk), the log is kept and the next try comes later.
   and the snapshot's handle keeps the old value alive.
 
 The cost is a pause that grows with the number of keys (RESULTS.md has it at
-1M). Splitting the map into shards (M4) would split the pause too. Memory
+1M). (M4 split the map into shards, which split the pause too.) Memory
 grows during a snapshot by the handle list plus any values overwritten
 meanwhile.
 
@@ -420,3 +420,82 @@ also decide whether followers use their own clock.
   smallest 64-bit number), now fixed.
 - **Not tested:** power loss, as in M2. With `never`, a power cut can also
   leave a damaged older segment, and the server then refuses to start.
+
+## M4: concurrency
+
+### The three designs
+
+| Design | How it works |
+|---|---|
+| One lock | the whole map behind one `RwLock` (M1 to M3) |
+| Shards | 64 maps, each behind its own `RwLock`; a key's hash picks its map |
+| Single writer | connections send commands to one thread that runs them all, like Redis |
+
+One lock is the sharded code with `--shards 1`. The single writer is a small
+adapter (`executor.rs`) behind a hidden flag, kept so the comparison can be
+rerun.
+
+### Decision: 64 shards
+
+The numbers are in RESULTS.md. In short, with `--fsync never`:
+
+- **Shards beat one lock** wherever requests are pipelined and there are 8 or
+  more clients, by up to 5x on Linux.
+- **The single writer keeps up** on pipelined traffic, and wins write-only
+  traffic at 128 clients on the Mac. But handing every request to
+  another thread costs a lone client 42% of its speed on the Mac and 46% on
+  Linux, without pipelining.
+- **With `--fsync always`** the disk decides, and on the Mac the designs can't
+  be told apart.
+
+### The bottleneck was a system call, not the lock
+
+Sharding alone didn't help pipelined writes at all, and the single writer beat
+it about 2 to 1. With `never`, each SET called `write()` while holding the log
+lock, and all shards share that lock. Sharding split the wrong thing.
+
+The rule is only that a write reaches the OS before its reply is sent. So a SET
+now copies its record into a buffer, and the connection writes the buffer out
+once, just before replying. That is one `write()` per batch, outside the log
+lock, and it covers everyone else's records too. With 8 or
+more pipelining clients on the Mac, that made even the one-lock design 2.6 to
+4.4 times faster. Sharding alone had gained at most 1.4 times.
+
+**What limits it now:** the log lock is still global, because the log is one
+ordered sequence. It is held for a checksum and a copy.
+
+### Locking rules
+
+- **Order:** shards by index, then the log. A multi-key `DEL` locks all its
+  shards first, so other clients see the keys vanish together, and two such
+  DELs can't deadlock.
+- **The shard stays locked while the record is logged**, so changes to one key
+  are in the log in the order they were applied.
+- **`EXISTS` with several keys and `DBSIZE`** look at one shard after another,
+  so they aren't one exact moment while writes are going on.
+
+### Snapshots, one shard at a time
+
+M3 paused all writers while copying the whole map. Now each shard is copied
+under its own lock, after the new log segment has been started at S+1. Writers
+keep going, so the copy can hold writes newer than S.
+
+- **Why that's safe:** recovery replays everything after S. Each record sets an
+  absolute result (this value, this expiry time, deleted), so replaying one
+  that the snapshot already contains ends in the same state.
+- **What it requires:** the log must hold those newer writes before the
+  snapshot appears on disk. Otherwise a crash could keep one key's newer value
+  and lose an older write to another key. So the snapshot waits for the log.
+
+### Testing
+
+- **Writes during a snapshot:** four threads write new keys while one snapshot
+  is taken; then stop, reopen, and check every key. Ten rounds.
+- **Clashing operations:** multi-key DELs in different orders, EXPIREs and SETs
+  during repeated snapshots, then reopen with a different number of shards.
+- **Checked against broken code.** Two copies were broken on purpose: one
+  copied the shards before starting the new log segment, one didn't wait for
+  the log. The first slipped past the original test, because a later snapshot
+  hid the loss. That is why the first test above stops after one snapshot.
+- **Crash harness:** 1,000 more kills, none lost. It can't catch the second bug,
+  because its clients never have two writes in flight; a unit test does.
