@@ -1,0 +1,34 @@
+# One leader (db1) and two followers. All on one machine, so this is for
+# trying rkv out: it does not protect against losing the machine.
+#
+#   docker compose up --build -d --wait
+#
+# After losing db1, docker-compose.failover.yml makes db2 the leader.
+
+x-db: &db
+  image: rkv
+  pull_policy: never # it's built here, by db1
+  restart: unless-stopped
+
+services:
+  db1:
+    <<: *db
+    build: .
+    # Only reachable from this computer: rkv has no passwords.
+    ports: ["127.0.0.1:${DB1_PORT:-6380}:6380"]
+    volumes: [db1:/data]
+  db2:
+    <<: *db
+    command: --follower-of db1:6380
+    ports: ["127.0.0.1:${DB2_PORT:-6381}:6380"]
+    volumes: [db2:/data]
+  db3:
+    <<: *db
+    command: --follower-of db1:6380
+    ports: ["127.0.0.1:${DB3_PORT:-6382}:6380"]
+    volumes: [db3:/data]
+
+volumes:
+  db1:
+  db2:
+  db3:

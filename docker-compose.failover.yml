@@ -1,0 +1,12 @@
+# Steps 3 to 5 of docs/FAILOVER.md: db2 leads, db1 and db3 follow it.
+# First stop db1, and check that db2 has everything it is going to get.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.failover.yml up -d --wait
+
+services:
+  db1:
+    command: --follower-of db2:6380
+  db2:
+    command: !reset []
+  db3:
+    command: --follower-of db2:6380
