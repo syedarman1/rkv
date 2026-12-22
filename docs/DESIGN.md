@@ -323,3 +323,100 @@ restart replays the log from disk, which is the source of truth.
   survives, so page-cache data survives, and that's why `never` passes too.
   Power-loss testing (a VM reset or a fault-injecting filesystem) is a
   stretch goal.
+
+## M3: snapshots and key expiry
+
+### Files
+
+| File | Holds |
+|---|---|
+| `wal-<N>.log` | log records from write number N on |
+| `snapshot-<S>.snap` | the whole database as of write S |
+| `LOCK` | locked while a server has the directory open |
+
+Restarting means: load the newest snapshot, then replay the segments after it.
+The first segment must start at S+1 and each one must continue the last;
+anything else refuses to start, because a gap means lost writes. `LOCK` exists
+because snapshots delete log files: two servers on one directory would now
+destroy each other's data. The OS releases it even after `kill -9`.
+
+### Taking a snapshot
+
+1. **Under the engine lock:** note the last write S, mark that S+1 starts a new
+   log segment, and copy a handle to every key and value. No file I/O for
+   `always` and `batch`: the log thread makes the switch when it reaches the
+   mark. (`never` has no log thread, so it creates the new file here.)
+2. **Without the lock:** write a `.tmp` file, fsync, rename, fsync the directory.
+3. Delete older snapshots and the segments up to S.
+
+The rename is the commit point. Before it, the old snapshot and full log are
+intact; after it, the new snapshot covers everything step 3 deletes. If a
+snapshot fails (say, a full disk), the log is kept and the next try comes later.
+
+### Decision: copy handles under the lock
+
+- **Redis forks**, and the OS copies memory pages lazily. That isn't an option
+  here: forking a multi-threaded Rust process is unsafe, and this workspace
+  forbids `unsafe`.
+- **Writing the file under the lock** would block every write for the whole
+  snapshot, not just the copy.
+- **Copying handles** works because values are immutable `Bytes`: a handle is a
+  pointer plus a reference count. Overwriting a key replaces the map's handle,
+  and the snapshot's handle keeps the old value alive.
+
+The cost is a pause that grows with the number of keys (RESULTS.md has it at
+1M). Splitting the map into shards (M4) would split the pause too. Memory
+grows during a snapshot by the handle list plus any values overwritten
+meanwhile.
+
+### Decision: when to snapshot
+
+When the log since the last snapshot reaches 64 MB **and** is at least as big
+as that snapshot. A fixed size alone would rewrite a 10 GB database for every
+64 MB of log. With both rules, snapshots write at most about as many bytes as
+the log did, and the log left to replay stays bounded by the same limit.
+
+### Decision: refuse a damaged snapshot
+
+A CRC covers the whole file. If it doesn't match, the server refuses to start.
+The log it replaced is gone, so the alternative is starting with missing data
+and not saying so.
+
+### Expiry
+
+- **Absolute times.** `SET k v EX 10` is logged as "expires at <Unix ms>". A
+  relative time would restart the countdown on every replay.
+- **Two steps.** Reads compare the expiry with the clock, so an expired key
+  disappears on time. A background thread frees the memory: 20 random keys, ten
+  times a second, repeating at once while more than a quarter were expired
+  (Redis's algorithm). `DBSIZE` counts expired keys until they are freed, as
+  Redis does.
+- **Picking random keys.** A `HashMap` can't do that cheaply, so the store
+  keeps a `Vec` of the keys that have an expiry, and each entry knows its slot.
+  Removing one is O(1): swap in the last element and update its slot.
+- **Removals aren't logged.** Replaying gives the same expiry times, so the
+  same keys are expired.
+- **Expired keys aren't dropped while loading.** The snapshot may say "expires
+  at 5" and a later log record "now expires at 500". Dropping the key at load
+  time would lose it.
+
+**Limit:** expiry trusts the system clock. If it jumps back, a key that expired
+but wasn't freed yet, or is replayed after a restart, can reappear. M5 must
+also decide whether followers use their own clock.
+
+### Testing
+
+- **Property tests** now mix SET with expiry, EXPIRE, DEL and snapshots, and
+  still check that a restart, or a log cut at a random byte, gives a state that
+  really existed.
+- **Snapshot files:** flipping a bit in any byte, or cutting the file anywhere,
+  is refused.
+- **Crash harness:** the server snapshots after every 2 KB of log, so kills
+  land around snapshots, and expiries are checked too. It counts how many kills
+  landed while a snapshot was being written. A copy of the code broken on
+  purpose (deleting the log before the new snapshot is safe) failed.
+- **Against Redis:** the same `SET EX` / `EXPIRE` / `TTL` commands, including
+  bad input, sent to both servers. This found one difference (`EXPIRE` with the
+  smallest 64-bit number), now fixed.
+- **Not tested:** power loss, as in M2. With `never`, a power cut can also
+  leave a damaged older segment, and the server then refuses to start.
