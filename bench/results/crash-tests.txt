@@ -27,3 +27,10 @@ mac:          crash test: fsync=batch runs=200 acknowledged_writes=19196 lost=0 
 mac:          crash test: fsync=never runs=200 acknowledged_writes=136132 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=49 elapsed=52.4s
 linux-docker: crash test: fsync=always runs=200 acknowledged_writes=176472 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=10 elapsed=47.6s
 linux-docker: crash test: fsync=never runs=200 acknowledged_writes=3424595 lost=0 restarts_from_snapshot=200 killed_mid_snapshot=74 elapsed=45.1s
+
+# M5 (2026-12-21): engine changed for replication. Policies ran side by side on a busy machine.
+mac:          crash test: fsync=always runs=200 acknowledged_writes=25050 lost=0 restarts_from_snapshot=150 killed_mid_snapshot=16 elapsed=77.9s
+mac:          crash test: fsync=batch runs=200 acknowledged_writes=17356 lost=0 restarts_from_snapshot=118 killed_mid_snapshot=7 elapsed=77.6s
+mac:          crash test: fsync=never runs=200 acknowledged_writes=85870 lost=0 restarts_from_snapshot=190 killed_mid_snapshot=37 elapsed=74.0s
+linux-docker: crash test: fsync=always runs=200 acknowledged_writes=47420 lost=0 restarts_from_snapshot=170 killed_mid_snapshot=8 elapsed=52.7s
+linux-docker: crash test: fsync=never runs=200 acknowledged_writes=2028265 lost=0 restarts_from_snapshot=198 killed_mid_snapshot=73 elapsed=55.8s

@@ -1,0 +1,8 @@
+# REPL_RUNS=200 REPL_FSYNC=<policy> cargo test --release -p rkv-server --test replication random -- --nocapture
+# M5, 2026-12-21. 4 writer clients; the leader is killed with SIGKILL and its follower promoted.
+# missing_after_failover: acknowledged writes the follower never got. Policies ran side by side on a busy machine.
+mac:          failover test: fsync=always runs=200 acknowledged_writes=11716 missing_after_failover=119 runs_with_missing=27 most_missing=33 follower_kills=113 full_copies=14 elapsed=60.4s
+mac:          failover test: fsync=batch runs=200 acknowledged_writes=11114 missing_after_failover=468 runs_with_missing=99 most_missing=8 follower_kills=98 full_copies=11 elapsed=66.1s
+mac:          failover test: fsync=never runs=200 acknowledged_writes=98737 missing_after_failover=116 runs_with_missing=74 most_missing=4 follower_kills=91 full_copies=64 elapsed=60.4s
+linux-docker: failover test: fsync=always runs=200 acknowledged_writes=30659 missing_after_failover=50 runs_with_missing=22 most_missing=4 follower_kills=108 full_copies=48 elapsed=47.5s
+linux-docker: failover test: fsync=never runs=200 acknowledged_writes=1223423 missing_after_failover=10734 runs_with_missing=181 most_missing=8085 follower_kills=95 full_copies=264 elapsed=40.8s

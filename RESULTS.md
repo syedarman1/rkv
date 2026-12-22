@@ -407,3 +407,97 @@ still 1.0–2.8 ms, because the disk is busy.
 Same harness as M3, 200 runs each: mac `always`, `batch` and `never`,
 linux-docker `always` and `never`. **0 acknowledged writes lost in 1,000 runs**,
 153 of them killed in the middle of a snapshot.
+
+## M5: replication (2026-12-21)
+
+```sh
+scripts/bench_replication.sh mac 3
+scripts/bench_replication.sh linux-docker 3   # inside the container, as above
+```
+
+Leader, followers and clients all run on one machine, so there is no real
+network here. Numbers are medians of 3 runs; every run is in
+`bench/results/replication-*.csv`.
+
+### How far behind is a follower?
+
+Time from the leader's OK until the follower answers a GET with the new value,
+measured over and over for 2 seconds (p50 / p99, ms):
+
+| fsync | Other writers | mac | linux-docker |
+|---|---:|---:|---:|
+| `always` | none | 0.07 / 0.18 | 0.10 / 0.27 |
+| `always` | 32 | 0.19 / 1.08 | 0.11 / 0.29 |
+| `never` | none | 0.07 / 0.23 | 0.22 / 0.65 |
+| `never` | 32 | 0.10 / 1.20 | 0.28 / 2.79 |
+
+This includes one GET round trip, so it can't show less than that. Between two
+machines, add the network's one-way delay. The worst single write took 27 ms on the
+Mac and 32 ms on Linux.
+
+### How long does catching up take?
+
+A follower is stopped, the keys are written (100-byte values), and it is started
+again. Time from starting the process until it has everything:
+
+| Keys missed | From | mac | linux-docker |
+|---:|---|---:|---:|
+| 10,000 | log | 6 ms | 7 ms |
+| 10,000 | full copy | 36 ms | 9 ms |
+| 1,000,000 | log | 473 ms | 638 ms |
+| 1,000,000 | full copy | 522 ms | 535 ms |
+
+A full copy of 1M keys is about as fast as replaying 1M records. It should win
+when keys are overwritten often (not measured here), because the log then holds far more records than
+there are keys.
+
+### What do followers cost the leader?
+
+SETs from 32 clients, thousands per second, with 0 / 1 / 2 followers:
+
+| | mac | linux-docker |
+|---|---:|---:|
+| `always`, pipeline 1 | 5.5 / 2.6 / 2.0 | 38 / 26 / 25 |
+| `never`, pipeline 1 | 153 / 101 / 115 | 338 / 253 / 195 |
+| `never`, pipeline 16 | 1,389 / 1,090 / 840 | 1,473 / 1,470 / 1,178 |
+
+**What limits these numbers.**
+
+- **Everything shares one machine.** With `always`, the followers fsync to the
+  same SSD as the leader, which is likely most of the drop there. With `never`
+  they compete for the same 11 cores. On separate machines the leader would only
+  pay for reading its log and sending it. I haven't measured that.
+- **Noise:** the fastest run of a row was up to 3.3x the slowest on the Mac and
+  1.9x on Linux. Trust the direction, not the exact ratios.
+- **Followers kept up:** when the load stopped, they had everything within 8 ms.
+
+Without followers, M5's leader showed no slowdown against M4: medians of five
+interleaved runs were 928k (M5) and 806k (M4) SETs/s at pipeline 16 with 32 clients on a
+busy Mac, a difference within the noise.
+
+### Failovers
+
+A leader is killed with `kill -9` under load, its follower is promoted, and the old
+leader rejoins. 200 failovers per row; the follower was also killed and restarted
+in about half of them.
+
+| Machine | fsync | Acknowledged writes | Missing after failover | Failovers with any missing |
+|---|---|---:|---:|---:|
+| mac | `always` | 11,716 | 119 | 27 |
+| mac | `batch` | 11,114 | 468 | 99 |
+| mac | `never` | 98,737 | 116 | 74 |
+| linux-docker | `always` | 30,659 | 50 | 22 |
+| linux-docker | `never` | 1,223,423 | 10,734 | 181 |
+
+- **All 1,000 were consistent:** the new leader had exactly the first N writes of
+  every client, and the old leader ended up identical to it.
+- **Writes do go missing,** because the leader doesn't wait for followers. These
+  were acknowledged but not yet copied when the leader died.
+- **The Linux `never` row** has one failover with 8,085 missing. The test
+  snapshots after every 20 KB of log, so a fast leader keeps deleting log its
+  follower still needs and forces full copies (264 there). With the default of 64 MB
+  that should be rare, but I haven't measured it. The machine was also overloaded.
+
+The crash harness (one server, no failover) also ran again, 200 times per policy
+on the changed engine: **0 acknowledged writes lost in 1,000 runs**, 141 of them killed
+in the middle of a snapshot.
