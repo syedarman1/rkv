@@ -328,6 +328,37 @@ async fn send_acks(
     }
 }
 
+/// Read one message, leaving its records in `records`, and return the leader's
+/// position. The time limit is for each read, not for the whole message: a
+/// large value on a slow link can take far longer than `LEADER_SILENT`, and
+/// giving up on it would mean starting it again, forever.
+async fn read_message(
+    rd: &mut (impl AsyncReadExt + Unpin),
+    records: &mut Vec<u8>,
+) -> anyhow::Result<u64> {
+    const SILENT: &str = "the leader went silent";
+    let mut header = [0; 12];
+    timeout(LEADER_SILENT, rd.read_exact(&mut header))
+        .await
+        .context(SILENT)??;
+    let (leader_seq, len) = header.split_at(8);
+    let leader_seq = u64::from_le_bytes(leader_seq.try_into()?);
+    let len = u32::from_le_bytes(len.try_into()?) as usize;
+
+    records.clear();
+    while records.len() < len {
+        let left = len - records.len();
+        // Not all at once: a bogus length shouldn't allocate gigabytes.
+        records.reserve(left.min(256 * 1024));
+        let mut part = (&mut *rd).take(left as u64);
+        let got = timeout(LEADER_SILENT, part.read_buf(records))
+            .await
+            .context(SILENT)??;
+        ensure!(got > 0, "the leader hung up");
+    }
+    Ok(leader_seq)
+}
+
 async fn receive_records(
     rd: &mut (impl AsyncReadExt + Unpin),
     engine: &Engine,
@@ -336,18 +367,7 @@ async fn receive_records(
     let mut records = Vec::new();
     let mut unsynced = 0;
     loop {
-        let message = async {
-            let leader_seq = rd.read_u64_le().await?;
-            let len = u64::from(rd.read_u32_le().await?);
-            records.clear();
-            // Not `vec![0; len]`: a bogus length shouldn't allocate gigabytes.
-            let got = (&mut *rd).take(len).read_to_end(&mut records).await?;
-            ensure!(got as u64 == len, "the leader hung up");
-            Ok(leader_seq)
-        };
-        let leader_seq = timeout(LEADER_SILENT, message)
-            .await
-            .context("the leader went silent")??;
+        let leader_seq = read_message(rd, &mut records).await?;
         let mut rest = &records[..];
         let mut batch = Vec::new();
         while !rest.is_empty() {
@@ -410,4 +430,40 @@ async fn receive_snapshot(
         Ok(())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // With the clock paused, tokio skips ahead whenever everything is waiting,
+    // so these take no real time.
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_message_may_take_longer_than_the_silence_limit() {
+        let (mut leader, mut follower) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            leader.write_all(&7u64.to_le_bytes()).await.unwrap();
+            leader.write_all(&20_000u32.to_le_bytes()).await.unwrap();
+            for _ in 0..20 {
+                tokio::time::sleep(LEADER_SILENT / 2).await;
+                leader.write_all(&[1; 1000]).await.unwrap();
+            }
+        });
+        let mut records = vec![9; 5]; // left over from the previous message
+        let seq = read_message(&mut follower, &mut records).await.unwrap();
+        assert_eq!((seq, records), (7, vec![1; 20_000]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_in_the_middle_of_a_message_is_an_error() {
+        let (mut leader, mut follower) = tokio::io::duplex(1024);
+        leader.write_all(&7u64.to_le_bytes()).await.unwrap();
+        leader.write_all(&100u32.to_le_bytes()).await.unwrap();
+        leader.write_all(&[1; 50]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let result = read_message(&mut follower, &mut Vec::new()).await;
+        assert!(result.unwrap_err().to_string().contains("silent"));
+        assert_eq!(started.elapsed().as_secs(), LEADER_SILENT.as_secs());
+    }
 }

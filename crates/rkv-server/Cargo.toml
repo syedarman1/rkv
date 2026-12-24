@@ -21,3 +21,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 rand.workspace = true
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
