@@ -10,6 +10,7 @@ pub mod replication;
 pub mod resp;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,6 +26,9 @@ use crate::resp::{Frame, Parser};
 /// commands in one `read` call.
 const READ_BUF: usize = 16 * 1024;
 
+/// How long to wait after a failed `accept`.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 /// Accept connections forever, spawning one task per connection.
 ///
 /// Each task gets its own clone of the executor, which holds an `Arc<Engine>`:
@@ -37,10 +41,25 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     info!(addr = %listener.local_addr()?, "listening");
     loop {
-        let (socket, peer) = listener.accept().await?;
+        // One client's trouble must not stop the server. `accept` can fail
+        // because that client is already gone, or because we are out of file
+        // descriptors. The pause gives other connections time to close, and
+        // keeps us from spinning until they do.
+        let (socket, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                warn!(error = %e, "could not accept a connection");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
         // Small request/response traffic: send each reply right away instead
         // of letting Nagle's algorithm hold it back to batch with later ones.
-        socket.set_nodelay(true)?;
+        // On macOS this fails if the client has already hung up.
+        if let Err(e) = socket.set_nodelay(true) {
+            debug!(%peer, error = %e, "client left before it was served");
+            continue;
+        }
         let executor = executor.clone();
         let status = Arc::clone(&status);
         tokio::spawn(async move {
