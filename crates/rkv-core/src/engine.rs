@@ -1810,12 +1810,27 @@ mod tests {
         let never = FsyncPolicy::Never;
         let (leader, _) = Engine::open(a.path(), manual(never)).unwrap();
         let (db, _) = Engine::open(z.path(), follower(never)).unwrap();
-        leader.set(b("k"), b("v"), Some(now_ms() + 50)).unwrap();
-        sync(&leader, &db);
+        let expire_at = Some(now_ms() + 50);
+        leader.set(b("k"), b("v"), expire_at).unwrap();
+        // Hand the follower that same write directly. With `sync`, a slow
+        // machine could take over 50 ms, and copy the removal along with it.
+        db.adopt_history(&leader.history().unwrap()).unwrap();
+        let (key, value) = (b("k"), b("v"));
+        let op = Op::Set {
+            key,
+            value,
+            expire_at,
+        };
+        db.replicate(vec![Record { seq: 1, op }]).unwrap();
+        // Long enough for a follower that wrongly removes keys to do so.
         std::thread::sleep(Duration::from_millis(400));
-        assert!(leader.is_empty());
+        let started = Instant::now();
+        while !leader.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "never freed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!((db.get(b"k"), db.len()), (None, 1), "hidden, not removed");
-        sync(&leader, &db);
+        assert!(!sync(&leader, &db), "a full copy would prove nothing");
         assert!(db.is_empty());
     }
 
