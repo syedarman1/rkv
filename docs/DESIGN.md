@@ -274,14 +274,23 @@ body   = seq:u64  op:u8  key_len:u32 key  [val_len:u32 val]     op 1 = SET, 2 = 
 
 ### Recovery: torn tail vs. corruption
 
-A crash can only damage the **last** record (a torn write), so recovery cuts
-that off and continues. Damage anywhere else isn't a crash; it's a bad disk, a
+A process crash can only damage the **last** record (a torn write), so recovery
+cuts that off and continues. Damage anywhere else isn't a crash; it's a bad disk, a
 bug, or a hand-edited file. Truncating there would silently drop acknowledged
 writes that come after it, so rkv refuses to start and reports the byte
 offset. A bad record counts as a torn tail only if the file ends inside it,
 it fails its CRC and ends exactly at EOF, or everything after it is zero bytes
 (some filesystems extend a file with zeros before the data lands). The
 truncation is itself fsynced before new appends start.
+
+**A bug in the first version:** each record starts with its length, and the
+checksum doesn't cover it. One flipped bit there could make a record in the
+middle of the log seem to run past the end of the file. That looked like a torn
+write, so everything after it was silently deleted. Now recovery first searches
+what it is about to cut off, and refuses to start if it finds an intact record.
+It works out each record's length from the key and value, so the file format
+didn't change. One case is left: damage to the contents of the very last record
+looks exactly like a torn write, and that one record is dropped.
 
 The WAL file's directory is fsynced after the file is created. Otherwise a
 crash right after creation can lose the directory entry, and the whole log

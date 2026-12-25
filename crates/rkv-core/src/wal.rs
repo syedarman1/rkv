@@ -39,6 +39,12 @@
 //! - it fails its checksum and ends exactly at EOF, or
 //! - everything from it to EOF is zero bytes (some filesystems extend a file
 //!   with zeros before the data reaches disk).
+//!
+//! A damaged length can fake the first two: it can point past EOF from the
+//! middle of the log. So before cutting anything off, recovery searches the
+//! part it would drop for an intact record, and refuses if there is one. What
+//! it still can't tell from a torn write is damage to the very last record
+//! that breaks its checksum.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -305,11 +311,57 @@ pub fn read_log(data: &[u8], first_seq: u64, file: &Path) -> Result<Recovered, W
         records.push(record);
         pos += end;
     }
+    if holds_intact_record(&data[pos..], next_seq) {
+        return Err(WalError::Corrupt {
+            file: file.to_path_buf(),
+            offset: (MAGIC.len() + pos) as u64,
+            reason: "a damaged record, but there are intact ones in the rest of the file",
+        });
+    }
     Ok(Recovered {
         records,
         valid_len: pos,
         discarded: data.len() - pos,
     })
+}
+
+/// Whether there is a complete record anywhere in `tail`, numbered `next_seq`
+/// or a little higher. Checking the number first makes this fast, and keeps
+/// bytes inside a value from passing for a record.
+fn holds_intact_record(tail: &[u8], next_seq: u64) -> bool {
+    let most = (tail.len() / (HEADER_LEN + MIN_BODY_LEN)) as u64;
+    (0..tail.len()).any(|at| {
+        let data = &tail[at..];
+        frame_seq(data).is_some_and(|seq| seq >= next_seq && seq - next_seq < most)
+            && is_intact(data)
+    })
+}
+
+/// Whether `data` starts with a record whose checksum matches. Works out the
+/// length from the key and value, because the length field may be what's
+/// damaged.
+fn is_intact(data: &[u8]) -> bool {
+    let body_len = |body: &[u8]| {
+        let mut r = body;
+        take_u64(&mut r)?;
+        let op = take(&mut r, 1)?[0];
+        let mut skip_bytes = || {
+            let len = u32::from_le_bytes(take(&mut r, 4)?.try_into().ok()?);
+            take(&mut r, len as usize)
+        };
+        skip_bytes()?; // key
+        if matches!(op, OP_SET | OP_SET_EX) {
+            skip_bytes()?; // value
+        }
+        if matches!(op, OP_SET_EX | OP_EXPIRE) {
+            take_u64(&mut r)?;
+        }
+        Some(body.len() - r.len())
+    };
+    let Some((header, rest)) = data.split_at_checked(HEADER_LEN) else {
+        return false;
+    };
+    body_len(rest).is_some_and(|len| crc32fast::hash(&rest[..len]).to_le_bytes() == header[4..])
 }
 
 /// Read a closed segment. Its last write finished long ago, so unlike in the
@@ -550,6 +602,50 @@ mod tests {
             read_log(&data, 1, Path::new("test")),
             Err(WalError::Corrupt { .. })
         ));
+    }
+
+    /// A length that now points past the end of the file looks like a write
+    /// that was cut off, but the records after it are all still there.
+    #[test]
+    fn any_flipped_bit_in_a_length_is_corruption() {
+        let records = sample();
+        let mut start = 0;
+        for r in &records {
+            for bit in 0..32 {
+                let mut data = encode_all(&records);
+                data[start + bit / 8] ^= 1 << (bit % 8);
+                match read_log(&data, 1, Path::new("test")) {
+                    Err(WalError::Corrupt { offset, .. }) => {
+                        assert_eq!(offset, (MAGIC.len() + start) as u64);
+                    }
+                    other => panic!("record {}, bit {bit}: {other:?}", r.seq),
+                }
+            }
+            start += frame_len(&encode_all(&records)[start..]).unwrap();
+        }
+    }
+
+    /// The same when the damaged record can't be read at all.
+    #[test]
+    fn a_wrecked_record_before_good_ones_is_corruption() {
+        let mut data = encode_all(&sample());
+        data[..HEADER_LEN + 10].fill(0x01); // a length of 16 MB
+        assert!(matches!(
+            read_log(&data, 1, Path::new("test")),
+            Err(WalError::Corrupt { offset: 8, .. })
+        ));
+    }
+
+    #[test]
+    fn a_damaged_log_is_left_as_it_was() {
+        let dir = TempDir::new("wal-damaged");
+        let path = dir.path().join("rkv.wal");
+        let mut data = MAGIC.to_vec();
+        data.extend(encode_all(&sample()));
+        data[MAGIC.len() + 2] ^= 1;
+        std::fs::write(&path, &data).unwrap();
+        assert!(Wal::open(&path, 1).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 
     #[test]
