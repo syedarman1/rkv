@@ -245,6 +245,11 @@ fn restarted_follower_catches_up_on_10k_keys() {
         assert_eq!(values(&follower, 10_000), values(&leader, 10_000));
         if full_copy {
             assert_eq!(follower.info("full_copies"), "1");
+            let started = Instant::now();
+            while follower.info("copying") != "no" {
+                assert!(started.elapsed() < PATIENCE, "never finished its copy");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
@@ -334,7 +339,7 @@ fn random_kills_and_failovers() {
     let runs = std::env::var("REPL_RUNS").map_or(5, |s| s.parse().unwrap());
     let fsync = std::env::var("REPL_FSYNC").unwrap_or_else(|_| "always".into());
     let (mut acked_total, mut lost_total, mut lost_runs, mut lost_most) = (0, 0, 0, 0);
-    let (mut follower_kills, mut full_copies) = (0, 0);
+    let (mut follower_kills, mut full_copies, mut half_copied) = (0, 0, 0);
     let started = Instant::now();
     for run in 0..runs {
         let (a, b) = (TempDir::new(), TempDir::new());
@@ -379,6 +384,12 @@ fn random_kills_and_failovers() {
         while follower.info("leader_link") != "down" {
             thread::sleep(Duration::from_millis(1));
         }
+        // The leader died during a full copy. The guide says to promote another
+        // follower, and here there is none.
+        if follower.info("copying") == "yes" {
+            half_copied += 1;
+            continue;
+        }
         follower.kill();
         let new = Server::start(&b.0, ANY, None, &fsync);
         let mut lost = 0;
@@ -411,7 +422,7 @@ fn random_kills_and_failovers() {
     println!(
         "failover test: fsync={fsync} runs={runs} acknowledged_writes={acked_total} \
          missing_after_failover={lost_total} runs_with_missing={lost_runs} most_missing={lost_most} \
-         follower_kills={follower_kills} full_copies={full_copies} elapsed={:.1}s",
+         follower_kills={follower_kills} full_copies={full_copies} not_promotable={half_copied} elapsed={:.1}s",
         started.elapsed().as_secs_f64()
     );
 }

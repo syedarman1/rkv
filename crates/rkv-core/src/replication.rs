@@ -19,7 +19,8 @@ use crate::snapshot::{list, segment_path, snapshot_path};
 use crate::wal::{MAGIC, frame_len, frame_seq, sync_parent_dir};
 
 const HISTORY_FILE: &str = "HISTORY";
-/// Exists while a follower is replacing its data with the leader's snapshot.
+/// Exists from when a follower starts replacing its data with the leader's
+/// snapshot until it has caught up far enough to have no gaps.
 const COPYING_FILE: &str = "COPYING";
 
 /// Size of the reads from the log, and roughly of the chunks sent.
@@ -194,9 +195,12 @@ fn open_segment(dir: &Path, first: u64) -> io::Result<File> {
 pub enum Source {
     /// The follower's data is a prefix of ours: just send what's missing.
     Continue(LogReader),
-    /// Send a snapshot of everything up to `seq` first.
+    /// Send a snapshot of everything up to `seq` first. It may hold some newer
+    /// writes too, but none after `until`. So the follower has no gaps once it
+    /// has the log up to there.
     Full {
         seq: u64,
+        until: u64,
         snapshot: File,
         bytes: u64,
         log: LogReader,
