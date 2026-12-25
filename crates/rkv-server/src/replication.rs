@@ -12,8 +12,12 @@
 //!
 //! ```text
 //! +CONTINUE <history>                  you have a prefix of my data
-//! +FULLSYNC <history> <seq> <bytes>    then a snapshot file of that many bytes
+//! +FULLSYNC <history> <seq> <until> <bytes>
+//!                                      then a snapshot file of that many bytes
 //! ```
+//!
+//! The snapshot has every write up to `seq` and perhaps some up to `until`. The
+//! follower has no gaps, and may be promoted, once it has the log up to there.
 //!
 //! After that the leader sends messages, and the follower keeps reporting the
 //! number of the last write it has made durable:
@@ -112,11 +116,12 @@ impl Status {
             let link = lock(&self.link);
             let _ = write!(
                 out,
-                "leader:{leader}\r\nleader_link:{}\r\nleader_seq:{}\r\nlag_writes:{}\r\nfull_copies:{}\r\n",
+                "leader:{leader}\r\nleader_link:{}\r\nleader_seq:{}\r\nlag_writes:{}\r\nfull_copies:{}\r\ncopying:{}\r\n",
                 if link.up { "up" } else { "down" },
                 link.leader_seq,
                 link.leader_seq.saturating_sub(last),
                 link.full_copies,
+                if engine.is_copying() { "yes" } else { "no" },
             );
         } else {
             let followers = lock(&self.followers);
@@ -172,13 +177,14 @@ pub async fn serve_follower(
         }
         Source::Full {
             seq,
+            until,
             mut snapshot,
             bytes,
             log,
         } => {
             info!(%addr, seq, bytes, "follower gets a full copy");
-            wr.write_all(format!("+FULLSYNC {own_history} {seq} {bytes}\r\n").as_bytes())
-                .await?;
+            let answer = format!("+FULLSYNC {own_history} {seq} {until} {bytes}\r\n");
+            wr.write_all(answer.as_bytes()).await?;
             loop {
                 let (file, chunk) = blocking(move || {
                     let mut chunk = Vec::with_capacity(256 * 1024);
@@ -292,12 +298,12 @@ async fn sync(
             }
             info!(leader, after = seq, "following");
         }
-        ["+FULLSYNC", id, seq, bytes] => {
-            let (seq, bytes) = (seq.parse()?, bytes.parse()?);
+        ["+FULLSYNC", id, seq, until, bytes] => {
+            let (seq, until, bytes) = (seq.parse()?, until.parse()?, bytes.parse()?);
             info!(leader, seq, bytes, "receiving a full copy");
-            receive_snapshot(&mut rd, engine, id, seq, bytes).await?;
+            receive_snapshot(&mut rd, engine, id, seq, until, bytes).await?;
             lock(&status.link).full_copies += 1;
-            info!(leader, after = seq, "full copy done; following");
+            info!(leader, after = seq, until, "snapshot received; following");
         }
         [] => bail!("the leader hung up"),
         _ => bail!("unexpected answer: {}", answer.trim()),
@@ -321,6 +327,7 @@ async fn send_acks(
 ) -> anyhow::Result<std::convert::Infallible> {
     loop {
         let seq = engine.durable_seq();
+        engine.finish_copy()?;
         wr.write_all(&seq.to_le_bytes()).await?;
         if let Ok(woken) = timeout(HEARTBEAT, engine.wait_beyond(seq)).await {
             woken?;
@@ -403,6 +410,7 @@ async fn receive_snapshot(
     engine: &Arc<Engine>,
     history: &str,
     seq: u64,
+    until: u64,
     bytes: u64,
 ) -> anyhow::Result<()> {
     // Recovery deletes `snapshot-*.tmp`, so a crash here leaves no litter.
@@ -426,7 +434,7 @@ async fn receive_snapshot(
     let (engine, history) = (Arc::clone(engine), history.to_string());
     blocking(move || {
         file.sync_all()?;
-        engine.install_snapshot(&path, seq, &history)?;
+        engine.install_snapshot(&path, seq, until, &history)?;
         Ok(())
     })
     .await

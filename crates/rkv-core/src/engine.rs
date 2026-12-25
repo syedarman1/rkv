@@ -262,6 +262,8 @@ struct Core {
     snapshotter: OnceLock<Thread>,
     /// See `replication.rs`. `None`: a follower that has never synced.
     history: Mutex<Option<String>>,
+    /// Follower: the full copy is finished once this write is on disk.
+    copying_until: Mutex<Option<u64>>,
     /// Held while taking a snapshot, so there is only ever one at a time.
     snapshotting: Mutex<()>,
     /// Locked for as long as the engine is open.
@@ -332,6 +334,7 @@ impl Engine {
             snapshot_wanted: AtomicBool::new(false),
             snapshotter: OnceLock::new(),
             history: Mutex::new(history),
+            copying_until: Mutex::new(None),
             snapshotting: Mutex::new(()),
             _dir_lock: dir_lock,
         });
@@ -559,8 +562,13 @@ impl Engine {
             };
             if let Some(log) = LogReader::open(&core.dir, seq + 1)? {
                 let bytes = snapshot.metadata()?.len();
+                // A snapshot file only gets its name once everything in it is
+                // durable in the log, so this covers it. The exact number isn't
+                // in the file, and a later one is just as safe.
+                let until = self.durable_seq();
                 return Ok(Source::Full {
                     seq,
+                    until,
                     snapshot,
                     bytes,
                     log,
@@ -599,8 +607,16 @@ impl Engine {
     ///
     /// The old and new files can't be swapped in one step, so a marker file
     /// covers the time in between. If we crash then, the next start sees the
-    /// marker and begins again from nothing.
-    pub fn install_snapshot(&self, path: &Path, seq: u64, id: &str) -> Result<(), WalError> {
+    /// marker and begins again from nothing. The marker stays until the log up
+    /// to `until` has arrived too (see [`Source::Full`]): before that, a newer
+    /// write can be here without an older one.
+    pub fn install_snapshot(
+        &self,
+        path: &Path,
+        seq: u64,
+        until: u64,
+        id: &str,
+    ) -> Result<(), WalError> {
         let core = &self.core;
         let _no_snapshots = lock(&core.snapshotting);
         // Check the file before touching anything we have.
@@ -636,12 +652,31 @@ impl Engine {
             };
             core.wake.notify_one();
             core.wait_logged(seq, switches)?;
-            replication::end_copy(&core.dir)
+            *lock(&core.copying_until) = Some(until);
+            std::io::Result::Ok(())
         })();
         if result.is_err() {
             core.fail(); // the files are in an unknown state
         }
         Ok(result?)
+    }
+
+    /// Follower: if a full copy is under way and everything it needs is on
+    /// disk by now, mark it finished. Call this whenever more is durable.
+    pub fn finish_copy(&self) -> std::io::Result<()> {
+        let mut until = lock(&self.core.copying_until);
+        if until.is_some_and(|until| self.durable_seq() >= until) {
+            self.core.sync_os_writer()?; // `never` hasn't synced it yet
+            replication::end_copy(&self.core.dir)?;
+            *until = None;
+        }
+        Ok(())
+    }
+
+    /// Whether this server has only part of its leader's data, so it can't be
+    /// promoted.
+    pub fn is_copying(&self) -> bool {
+        replication::is_half_copied(&self.core.dir)
     }
 
     /// Stop the background threads. The log thread first writes and syncs
@@ -1656,13 +1691,14 @@ mod tests {
             }
             Source::Full {
                 seq,
+                until,
                 mut snapshot,
                 log,
                 ..
             } => {
                 let path = to.data_dir().join("snapshot-from-leader.tmp");
                 std::io::copy(&mut snapshot, &mut File::create(&path).unwrap()).unwrap();
-                to.install_snapshot(&path, seq, &id).unwrap();
+                to.install_snapshot(&path, seq, until, &id).unwrap();
                 (log, true)
             }
         };
@@ -1677,6 +1713,11 @@ mod tests {
             }
             to.replicate(records).unwrap();
         }
+        to.write_to_os(to.last_seq()).unwrap();
+        while to.durable_seq() < to.last_seq() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        to.finish_copy().unwrap();
         full
     }
 
@@ -1801,6 +1842,93 @@ mod tests {
         ));
         let (db, _) = Engine::open(dir.path(), follower(always)).unwrap();
         assert_eq!((db.len(), db.last_seq(), db.history()), (0, 0, None));
+    }
+
+    /// A snapshot can hold write 3 without write 2. A follower that has only
+    /// the snapshot must not lead; once it has the log up to 3, it may.
+    #[test]
+    fn a_copy_that_has_not_caught_up_cannot_lead() {
+        for policy in policies() {
+            let (a, z) = (TempDir::new("repl-a"), TempDir::new("repl-b"));
+            // What a snapshot at 1 looks like if write 3 slipped in.
+            let entries = [(b("a"), b("1"), None), (b("c"), b("3"), None)];
+            snapshot::write(a.path(), 1, &entries, || false).unwrap();
+            let set = |seq, key| Record {
+                seq,
+                op: Op::Set {
+                    key: b(key),
+                    value: b(&seq.to_string()),
+                    expire_at: None,
+                },
+            };
+            for (records, complete) in [
+                (vec![], false),
+                (vec![set(2, "b")], false),
+                (vec![set(2, "b"), set(3, "c")], true),
+            ] {
+                let (db, _) = Engine::open(z.path(), follower(policy)).unwrap();
+                let copy = z.path().join("snapshot-from-leader.tmp");
+                std::fs::copy(snapshot_path(a.path(), 1), &copy).unwrap();
+                db.install_snapshot(&copy, 1, 3, "h").unwrap();
+                db.replicate(records).unwrap();
+                let last = db.last_seq();
+                db.write_to_os(last).unwrap();
+                while db.durable_seq() < last {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                db.finish_copy().unwrap();
+                assert_eq!(db.is_copying(), !complete);
+                drop(db);
+                match Engine::open(z.path(), manual(policy)) {
+                    Err(WalError::HalfCopied(_)) => assert!(!complete),
+                    Ok((db, _)) => assert!(complete && db.len() == 3),
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+
+    /// The other half: `until` really covers whatever got into a snapshot
+    /// while clients kept writing.
+    #[test]
+    fn a_full_copy_names_a_point_after_all_its_writes() {
+        const FILL: u64 = 50_000;
+        for _ in 0..20 {
+            let dir = TempDir::new("repl-until");
+            let (leader, _) = Engine::open(dir.path(), manual(FsyncPolicy::Never)).unwrap();
+            for i in 0..FILL {
+                leader.set(b(&format!("fill{i}")), b("v"), None).unwrap();
+            }
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|t| {
+                t.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        // The key is the write's own number.
+                        let seq = leader.last_seq() + 1;
+                        leader.set(b(&format!("n{seq}")), b("v"), None).unwrap();
+                    }
+                });
+                while leader.last_seq() < FILL + 10 {
+                    std::thread::yield_now();
+                }
+                leader.snapshot().unwrap().unwrap();
+                stop.store(true, Ordering::Relaxed);
+            });
+            // No matching history, so this is a full copy.
+            let Source::Full { seq, until, .. } = leader.source_for(1, None).unwrap() else {
+                panic!("expected a full copy");
+            };
+            let (stores, _) = snapshot::load(&snapshot_path(dir.path(), seq), seq, 1).unwrap();
+            let numbers = stores[0]
+                .iter()
+                .filter_map(|(k, ..)| std::str::from_utf8(k).ok()?.strip_prefix('n')?.parse().ok());
+            let newest: u64 = numbers.max().unwrap();
+            assert!(newest <= until, "holds write {newest}, promised {until}");
+            if newest > seq {
+                return; // this one did catch a newer write
+            }
+        }
+        panic!("no snapshot caught a newer write, so nothing was tested");
     }
 
     /// Only the leader removes expired keys, and followers hear about it.

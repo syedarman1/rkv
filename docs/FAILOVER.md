@@ -26,7 +26,8 @@ There is no password or encryption, so only do this on a private network.
    ```
 
    Wait for `leader_link:down`: by then the follower has applied everything it
-   received. Then pick the one with the highest `last_seq`. The `history` lines
+   received. Leave out any with `copying:yes`: they have only part of the data.
+   Then pick the one with the highest `last_seq`. The `history` lines
    must be the same on all of them; a follower with a different one was not
    up to date with this leader.
 
@@ -70,5 +71,6 @@ it instead of failing over loses nothing (with `--fsync always` or `batch`).
 
 ## If a follower won't start as leader
 
-"was in the middle of copying its leader's data" means that server was killed
-during a full copy and has only part of the data. Promote a different one.
+"was in the middle of copying its leader's data" means that server had not finished
+a full copy, or the writes made during it, so it has only part of the data. Promote
+a different one.

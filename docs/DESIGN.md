@@ -610,6 +610,18 @@ between any two. A `COPYING` marker file covers them: if it exists at startup,
 the follower throws everything away and starts again. A server that finds it
 refuses to start as a leader, since it would be serving half a database.
 
+**A bug in the first version:** the marker was removed as soon as the snapshot was
+in place. But a snapshot is taken while clients keep writing, so it can hold write
+105 and not 103; the log after it fills that in. If the leader died before sending
+that log, the promoted follower had a gap. The 1,000 random failovers never hit
+that moment, but a test aimed at it did every time. Now the leader also sends the
+number of its last durable write, which is at or after everything in the snapshot,
+and the marker stays until the follower has the log up to there on its disk.
+
+The price: a follower that restarts before then copies again from the start, and if
+the leader is lost at that point and there is no other follower, there is nothing to
+promote. `INFO` shows `copying:yes` meanwhile.
+
 ### What replication does not promise
 
 - **Acknowledged writes can be lost in a failover.** The leader answers clients
