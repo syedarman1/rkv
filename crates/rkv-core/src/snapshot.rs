@@ -1,8 +1,9 @@
-//! Snapshots, and the files in a data directory.
+//! Snapshots (copies of the whole database on disk), and the files in a data
+//! directory.
 //!
 //! ```text
 //! snapshot-<S>.snap   the whole database, with every write up to number S
-//! wal-<N>.log         a log segment whose first record is write number N
+//! wal-<N>.log         a segment (one file of the log), starting at write number N
 //! *.tmp               a snapshot still being written
 //! LOCK                held by the running process
 //! HISTORY, COPYING    see `replication.rs`
@@ -11,31 +12,36 @@
 //! # Taking a snapshot
 //!
 //! 1. Note the last sequence number S and start a new log segment at S+1.
-//! 2. One shard at a time, take its lock and copy handles to its entries.
+//! 2. One shard at a time, take its lock and copy handles to its entries. (A
+//!    handle points to the data; the keys and values themselves aren't copied.)
 //! 3. Wait until the log is as durable as the policy promises for everything
 //!    copied. Then write a `.tmp` file, fsync it, rename it to its final
 //!    name, and fsync the directory.
 //! 4. Delete older snapshots and every segment that starts at or before S.
 //!
 //! Writes continue during step 2, so the copy can hold some writes newer than
-//! S. That is safe because replaying the log from S+1 over it ends in the
-//! right state: every record sets an absolute result, so applying one that is
-//! already included changes nothing in the end. It does need those newer
-//! writes to be in the log, hence the wait in step 3. Otherwise a crash could
-//! recover one key's newer value without another key's older one.
+//! S. That is safe because replaying the log from S+1 over it ends in the right
+//! state: every record says what the result is ("the value is now x"), not how
+//! to change it, so applying one that is already included changes nothing in
+//! the end. It does need those newer writes to be in the log, hence the wait in
+//! step 3. Otherwise a crash could recover one key's newer value without
+//! another key's older one.
 //!
 //! A crash at any point leaves a usable directory. Before the rename the old
 //! snapshot and all log segments are still there; after it the new snapshot
-//! replaces them, whether or not step 4 finished. Rename is atomic, so a file
-//! called `.snap` is always complete.
+//! replaces them, whether or not step 4 finished. A rename happens completely
+//! or not at all, so a file called `.snap` is always complete.
 //!
-//! # Format (little-endian)
+//! # Format (numbers are little-endian: lowest byte first)
 //!
 //! ```text
 //! magic(8) seq:u64 count:u64
 //! count x [key_len:u32 key val_len:u32 val has_expiry:u8 [expire_at:u64]]
 //! crc32:u32 of everything before it
 //! ```
+//!
+//! `magic` marks the file as an rkv snapshot. The CRC-32 is a checksum: it shows
+//! whether any byte was damaged.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -107,8 +113,8 @@ pub fn remove_obsolete(dir: &Path, seq: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Write a snapshot durably. Returns its size in bytes. `cancelled` is polled
-/// between chunks, so a shutdown doesn't wait for a large snapshot.
+/// Write a snapshot and fsync it. Returns its size in bytes. `cancelled` is
+/// checked between chunks, so a shutdown doesn't wait for a large snapshot.
 pub fn write(
     dir: &Path,
     seq: u64,

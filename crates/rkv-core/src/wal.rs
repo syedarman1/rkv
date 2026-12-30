@@ -1,15 +1,19 @@
-//! Write-ahead log (WAL).
+//! Write-ahead log (WAL): the file every change is written to first.
 //!
-//! Every change is appended here, and made durable according to the fsync
+//! Every change is added to its end, and made durable according to the fsync
 //! policy, *before* the client is told it succeeded. On startup the log is
-//! replayed to rebuild the in-memory state.
+//! replayed, making the same changes again to rebuild the in-memory state.
+//!
+//! "Durable" means it survives a crash or power loss. A normal write only
+//! hands the data to the OS, which may keep it in memory for a while; `fsync`
+//! waits until it is on the disk.
 //!
 //! # File format
 //!
 //! ```text
 //! file   = magic record*
 //! magic  = "RKVWAL" 0x00 0x01                      (8 bytes; last byte is the version)
-//! record = len:u32 crc:u32 body                   (little-endian)
+//! record = len:u32 crc:u32 body                   (little-endian: lowest byte first)
 //! body   = seq:u64 op:u8 key_len:u32 key ...
 //!          op 1 = SET     ... val_len:u32 val
 //!          op 2 = DEL
@@ -20,11 +24,13 @@
 //! `expire_at` is an absolute time (Unix milliseconds), not "seconds from
 //! now", so a replay hours later gives the same expiry.
 //!
-//! The log is a series of segment files; see `snapshot.rs` for how they are
-//! named, closed and deleted.
+//! The log is split into several files, called segments; see `snapshot.rs` for
+//! how they are named, closed and deleted.
 //!
-//! `len` is the length of `body`; `crc` is CRC-32 of `body`. Sequence numbers
-//! go up by exactly one per record; replication (M5) streams the log by them.
+//! `magic` marks the file as an rkv log. `len` is the length of `body`; `crc`
+//! is its CRC-32, a checksum that shows whether the bytes were damaged. `seq`
+//! is the sequence number: it goes up by exactly one per record, and
+//! replication (M5) uses it to know which records a follower still needs.
 //!
 //! # Recovery rules
 //!
@@ -33,18 +39,18 @@
 //! anywhere else means something other than a crash went wrong (a bad disk,
 //! a bug, a hand-edited file). Dropping everything after it would silently
 //! lose acknowledged writes, so recovery refuses to start and reports the
-//! byte offset instead. Concretely, a bad record is treated as a torn tail
-//! only if:
-//! - the file ends inside it (its header or body runs past EOF), or
-//! - it fails its checksum and ends exactly at EOF, or
-//! - everything from it to EOF is zero bytes (some filesystems extend a file
-//!   with zeros before the data reaches disk).
+//! byte offset instead. Concretely, a bad record is treated as a "torn tail",
+//! the remains of a torn write at the end of the file, only if:
+//! - the file ends inside it (in its header or its body), or
+//! - it fails its checksum and ends exactly where the file does, or
+//! - everything from it to the end of the file is zero bytes (some filesystems
+//!   extend a file with zeros before the data reaches disk).
 //!
-//! A damaged length can fake the first two: it can point past EOF from the
-//! middle of the log. So before cutting anything off, recovery searches the
-//! part it would drop for an intact record, and refuses if there is one. What
-//! it still can't tell from a torn write is damage to the very last record
-//! that breaks its checksum.
+//! A damaged length can fake the first two: it can point past the end of the
+//! file from the middle of the log. So before cutting anything off, recovery
+//! searches the part it would drop for an intact record, and refuses if there
+//! is one. What it still can't tell from a torn write is damage to the very
+//! last record that breaks its checksum.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -59,7 +65,7 @@ use crate::error::MAX_KEY_LEN;
 pub const MAGIC: &[u8; 8] = b"RKVWAL\x00\x01";
 const HEADER_LEN: usize = 8; // len:u32 + crc:u32
 const MIN_BODY_LEN: usize = 8 + 1 + 4; // seq + op + key_len
-/// Largest value we accept, matching the protocol's 512 MiB bulk limit.
+/// Largest value we accept: 512 MiB, the Redis protocol's limit for a string.
 pub const MAX_VALUE_LEN: usize = 512 * 1024 * 1024;
 const MAX_BODY_LEN: usize = MIN_BODY_LEN + MAX_KEY_LEN + 4 + MAX_VALUE_LEN + 8;
 
@@ -92,13 +98,13 @@ pub struct Record {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WalError {
-    #[error("WAL I/O error: {0}")]
+    #[error("reading or writing the data files failed: {0}")]
     Io(#[from] io::Error),
-    #[error("{0} is not an rkv WAL (bad magic header)")]
+    #[error("{0} is not an rkv data file (it does not start like one)")]
     BadHeader(PathBuf),
     #[error(
-        "{} is corrupt at byte {offset}: {reason}. This is not a torn final write, \
-         so rkv will not guess; inspect or restore the file", file.display()
+        "{} is damaged at byte {offset}: {reason}. This is more than a last write cut \
+         off by a crash, so rkv will not guess; inspect or restore the file", file.display()
     )]
     Corrupt {
         file: PathBuf,
@@ -175,21 +181,21 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 
 /// Total length of the record at the start of `data`, header included. `None`
 /// if the header isn't complete.
-pub(crate) fn frame_len(data: &[u8]) -> Option<usize> {
+pub(crate) fn record_len(data: &[u8]) -> Option<usize> {
     let len = data.first_chunk::<4>()?;
     Some(HEADER_LEN + u32::from_le_bytes(*len) as usize)
 }
 
 /// Sequence number of the record at the start of `data`.
-pub(crate) fn frame_seq(data: &[u8]) -> Option<u64> {
+pub(crate) fn record_seq(data: &[u8]) -> Option<u64> {
     take_u64(&mut data.get(HEADER_LEN..)?)
 }
 
-/// Decode one record from a stream. `Ok(None)`: more bytes are needed.
-/// Otherwise the record and its length. A stream has no torn tail, so any
-/// damage is an error.
+/// Decode one record received over the network. `Ok(None)`: more bytes are
+/// needed. Otherwise the record and its length. Unlike a file after a crash,
+/// this can't end in a torn write, so any damage is an error.
 pub fn decode_record(data: &[u8]) -> Result<Option<(Record, usize)>, &'static str> {
-    let Some(end) = frame_len(data) else {
+    let Some(end) = record_len(data) else {
         return Ok(None);
     };
     if !(MIN_BODY_LEN..=MAX_BODY_LEN).contains(&(end - HEADER_LEN)) {
@@ -248,8 +254,8 @@ pub(crate) fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     Some(head)
 }
 
-/// A length-prefixed byte string. Copied into its own allocation: a slice of
-/// the file buffer would keep the whole log's bytes alive in memory.
+/// A byte string, stored as its length and then its bytes. Copied into its own
+/// memory: a slice of the file buffer would keep the whole log in memory.
 pub(crate) fn take_bytes(r: &mut &[u8]) -> Option<Bytes> {
     let len = u32::from_le_bytes(take(r, 4)?.try_into().ok()?) as usize;
     take(r, len).map(Bytes::copy_from_slice)
@@ -294,7 +300,7 @@ pub fn read_log(data: &[u8], first_seq: u64, file: &Path) -> Result<Recovered, W
         }
         let end = HEADER_LEN + len;
         if rest.len() < end {
-            break; // torn: the body runs past EOF
+            break; // torn: the body runs past the end of the file
         }
         let body = &rest[HEADER_LEN..end];
         if crc32fast::hash(body) != crc {
@@ -332,7 +338,7 @@ fn holds_intact_record(tail: &[u8], next_seq: u64) -> bool {
     let most = (tail.len() / (HEADER_LEN + MIN_BODY_LEN)) as u64;
     (0..tail.len()).any(|at| {
         let data = &tail[at..];
-        frame_seq(data).is_some_and(|seq| seq >= next_seq && seq - next_seq < most)
+        record_seq(data).is_some_and(|seq| seq >= next_seq && seq - next_seq < most)
             && is_intact(data)
     })
 }
@@ -365,7 +371,7 @@ fn is_intact(data: &[u8]) -> bool {
 }
 
 /// Read a closed segment. Its last write finished long ago, so unlike in the
-/// live segment even a torn tail is corruption.
+/// segment still being written, even a torn tail means real damage.
 pub fn read_closed(path: &Path, first_seq: u64) -> Result<Recovered, WalError> {
     let data = std::fs::read(path)?;
     let Some(records) = data.strip_prefix(MAGIC) else {
@@ -376,7 +382,7 @@ pub fn read_closed(path: &Path, first_seq: u64) -> Result<Recovered, WalError> {
         return Err(WalError::Corrupt {
             file: path.to_path_buf(),
             offset: (MAGIC.len() + recovered.valid_len) as u64,
-            reason: "a closed log segment ends mid-record",
+            reason: "a finished log file ends in the middle of a record",
         });
     }
     Ok(recovered)
@@ -424,7 +430,7 @@ impl Wal {
             warn!(
                 bytes = recovered.discarded,
                 offset = end,
-                "WAL had a torn final write; truncating it"
+                "the last write in the log is incomplete, as after a crash; removing it"
             );
             file.set_len(end)?;
             file.sync_all()?;
@@ -452,9 +458,9 @@ impl Wal {
     }
 
     /// Write encoded records with one `write` call. After this returns `Ok`,
-    /// the bytes are in the OS page cache: they survive the *process*
-    /// crashing (even `kill -9`), but not a power loss or kernel crash until
-    /// they are fsynced.
+    /// the bytes are in the OS page cache (its in-memory copy of files): they
+    /// survive the *process* crashing (even `kill -9`), but not a power loss
+    /// or the OS crashing, until they are fsynced.
     pub fn append_encoded(&mut self, bytes: &[u8]) -> io::Result<()> {
         (&*self.file).write_all(bytes)
     }
@@ -621,7 +627,7 @@ mod tests {
                     other => panic!("record {}, bit {bit}: {other:?}", r.seq),
                 }
             }
-            start += frame_len(&encode_all(&records)[start..]).unwrap();
+            start += record_len(&encode_all(&records)[start..]).unwrap();
         }
     }
 
