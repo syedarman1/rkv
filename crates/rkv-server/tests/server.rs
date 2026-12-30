@@ -33,6 +33,7 @@ async fn start() -> SocketAddr {
         listener,
         Executor::Direct(Arc::new(engine)),
         Arc::new(Status::leader()),
+        1000,
     ));
     addr
 }
@@ -186,44 +187,107 @@ async fn clients_that_reset_at_once_do_not_stop_the_server() {
     call(&mut c, &["PING"], b"+PONG\r\n").await;
 }
 
-/// Running out of file descriptors used to stop the server too. Needs a real
-/// process, since the limit is per process.
+/// A server in its own process, for limits that apply to a whole process.
+struct Process {
+    child: std::process::Child,
+    addr: String,
+    dir: std::path::PathBuf,
+}
+
+impl Process {
+    /// `files` is how many files and connections it may have open.
+    fn start(name: &str, files: u32, args: &[&str]) -> Process {
+        let dir = std::env::temp_dir().join(format!("rkv-it-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -n {files} && exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_rkv-server"))
+            .args(["--addr", "127.0.0.1:0", "--data-dir"])
+            .arg(&dir)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addr = line.trim().strip_prefix("rkv listening on ").unwrap();
+        Process {
+            addr: addr.to_string(),
+            child,
+            dir,
+        }
+    }
+
+    async fn connect(&self) -> TcpStream {
+        TcpStream::connect(&self.addr).await.unwrap()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Running out of file descriptors used to stop the server too.
 #[tokio::test]
 async fn survives_running_out_of_file_descriptors() {
-    let dir = std::env::temp_dir().join(format!("rkv-it-fds-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut server = std::process::Command::new("sh")
-        .args(["-c", "ulimit -n 40 && exec \"$0\" \"$@\""])
-        .arg(env!("CARGO_BIN_EXE_rkv-server"))
-        .args(["--addr", "127.0.0.1:0", "--data-dir"])
-        .arg(&dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let addr = line.trim().strip_prefix("rkv listening on ").unwrap();
-    let addr = addr.to_string();
-
+    let server = Process::start("fds", 40, &[]);
     // The OS completes these connections even while the server can't take them.
     let mut clients = Vec::new();
     for _ in 0..60 {
-        clients.push(TcpStream::connect(&addr).await.unwrap());
+        clients.push(server.connect().await);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(clients);
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let ping = async move {
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        call(&mut c, &["PING"], b"+PONG\r\n").await;
-    };
-    let answered = timeout(Duration::from_secs(10), tokio::spawn(ping)).await;
-    // Stop the server before any assertion can fail.
-    let _ = server.kill();
-    let _ = server.wait();
-    let _ = std::fs::remove_dir_all(&dir);
-    answered.expect("no answer in time").unwrap();
+    let mut c = server.connect().await;
+    let ping = call(&mut c, &["PING"], b"+PONG\r\n");
+    timeout(PATIENCE, ping).await.expect("no answer in time");
+}
+
+/// The log moves to a new file now and then. When connections had used up all
+/// the file descriptors, that failed, and writes stayed off until a restart.
+#[tokio::test]
+async fn too_many_connections_do_not_stop_writes() {
+    let args = ["--fsync", "never", "--snapshot-log-bytes", "20000"];
+    let server = Process::start("flood", 100, &args);
+    let mut c = server.connect().await;
+    call(&mut c, &["PING"], b"+PONG\r\n").await;
+    let mut flood = Vec::new();
+    for _ in 0..120 {
+        flood.push(server.connect().await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let value = "x".repeat(1000);
+    for i in 0..200 {
+        call(&mut c, &["SET", &format!("key:{i}"), &value], b"+OK\r\n").await;
+    }
+}
+
+#[tokio::test]
+async fn connections_over_the_limit_are_told_why() {
+    let server = Process::start("limit", 256, &["--max-connections", "2"]);
+    let (mut a, mut b) = (server.connect().await, server.connect().await);
+    call(&mut a, &["PING"], b"+PONG\r\n").await;
+    call(&mut b, &["PING"], b"+PONG\r\n").await;
+    let mut refused = Vec::new();
+    let mut c = server.connect().await;
+    let read = c.read_to_end(&mut refused);
+    timeout(PATIENCE, read).await.expect("not refused").unwrap();
+    assert_eq!(refused, b"-ERR max number of clients reached\r\n");
+
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    call(&mut server.connect().await, &["PING"], b"+PONG\r\n").await;
+    call(&mut b, &["PING"], b"+PONG\r\n").await;
 }

@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::command::Command;
@@ -29,16 +30,24 @@ const READ_BUF: usize = 16 * 1024;
 /// How long to wait after a failed `accept`.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
+/// Files kept back for the database: log files, snapshots, and up to two for
+/// each follower.
+const RESERVED_FILES: usize = 32 + 2 * replication::MAX_FOLLOWERS;
+
 /// Accept connections forever, spawning one task per connection.
 ///
 /// Each task gets its own clone of the executor, which holds an `Arc<Engine>`:
 /// shared ownership of one engine, which is freed when the last connection
 /// and `main` let go of it.
+///
+/// Connections beyond `max_connections` get an error and are closed.
 pub async fn serve(
     listener: TcpListener,
     executor: Executor,
     status: Arc<Status>,
+    max_connections: usize,
 ) -> std::io::Result<()> {
+    let places = Arc::new(Semaphore::new(max_connections));
     info!(addr = %listener.local_addr()?, "listening");
     loop {
         // One client's trouble must not stop the server. `accept` can fail
@@ -60,9 +69,16 @@ pub async fn serve(
             debug!(%peer, error = %e, "client left before it was served");
             continue;
         }
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+            debug!(%peer, "refused: too many connections");
+            // The socket's own buffer is empty, so this can't be held up.
+            let _ = socket.try_write(b"-ERR max number of clients reached\r\n");
+            continue;
+        };
         let executor = executor.clone();
         let status = Arc::clone(&status);
         tokio::spawn(async move {
+            let _place = place; // free again when this task ends
             debug!(%peer, "connected");
             if let Err(e) = handle(socket, &executor, &status).await {
                 warn!(%peer, error = format!("{e:#}"), "connection closed");
@@ -70,6 +86,25 @@ pub async fn serve(
             debug!(%peer, "disconnected");
         });
     }
+}
+
+/// How many connections we can take, at most `wanted`. The OS limits how many
+/// files and connections a process may have open, and the database needs some
+/// for itself: if it can't start a new log file, it has to stop taking writes.
+///
+/// Rust's standard library can't ask for that limit, so this finds out by
+/// opening files. Call it before serving.
+pub fn connection_limit(wanted: usize) -> std::io::Result<usize> {
+    let file = std::fs::File::open("/dev/null")?;
+    let open: Vec<_> = (0..wanted.saturating_add(RESERVED_FILES))
+        .map_while(|_| file.try_clone().ok())
+        .collect();
+    // With a very low limit, share what there is.
+    let free = open
+        .len()
+        .saturating_sub(RESERVED_FILES)
+        .max(open.len() / 2);
+    Ok(wanted.min(free).max(1))
 }
 
 /// Serve one client until it disconnects.
