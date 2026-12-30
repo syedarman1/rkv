@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,9 +120,17 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(&args.addr)
         .await
         .with_context(|| format!("binding {}", args.addr))?;
+    let addr = listener.local_addr()?;
+    if !only_this_machine(addr.ip()) {
+        tracing::warn!(
+            %addr,
+            "other machines may be able to connect, and rkv has no password: \
+             anyone who can reach this address can read, change and copy all the data"
+        );
+    }
     // One line on stdout so scripts and tests can find the port (logs go to
     // stderr).
-    println!("rkv listening on {}", listener.local_addr()?);
+    println!("rkv listening on {addr}");
 
     let executor = if args.single_writer {
         Executor::single_writer(Arc::clone(&engine))
@@ -145,4 +154,24 @@ async fn main() -> anyhow::Result<()> {
     }
     engine.shutdown(); // final fsync
     Ok(())
+}
+
+/// Whether only programs on this machine can connect to `ip`.
+fn only_this_machine(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback() // canonical: ::ffff:127.0.0.1 is 127.0.0.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_which_addresses_others_can_reach() {
+        for ip in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+            assert!(only_this_machine(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["0.0.0.0", "::", "192.168.1.5", "::ffff:10.0.0.1"] {
+            assert!(!only_this_machine(ip.parse().unwrap()), "{ip}");
+        }
+    }
 }
