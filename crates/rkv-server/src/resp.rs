@@ -26,7 +26,12 @@ pub const MAX_LINE_LEN: usize = 64 * 1024;
 /// Largest bulk string. Same as Redis's default `proto-max-bulk-len`.
 pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 /// Largest array length a client may announce.
-pub const MAX_ARRAY_LEN: usize = i32::MAX as usize;
+pub const MAX_ARRAY_LEN: usize = 1024 * 1024;
+/// Most memory one request may take: the largest value, plus room for its key
+/// and options. Without this, a client could send an array of tiny elements,
+/// each of which costs us far more than the few bytes it was sent as, or of
+/// many large ones, and never finish it.
+const MAX_REQUEST_MEMORY: usize = MAX_BULK_LEN + (1 << 20);
 /// Deepest array nesting. Commands are depth 1; this stops a client from
 /// making us build an unbounded stack.
 pub const MAX_DEPTH: usize = 32;
@@ -61,6 +66,8 @@ pub enum ProtocolError {
     LineTooLong,
     #[error("arrays nested too deeply")]
     TooDeep,
+    #[error("request takes too much memory")]
+    RequestTooLarge,
 }
 
 impl Frame {
@@ -119,7 +126,8 @@ pub(crate) fn put_header(out: &mut BytesMut, prefix: u8, n: i64) {
 /// - `stack`: arrays still being filled, innermost last, each with the number
 ///   of elements it still needs;
 /// - `bulk_len`: set after a `$n` header while we wait for the n-byte payload;
-/// - `scanned`: how much of an unfinished line we already searched for `\n`.
+/// - `scanned`: how much of an unfinished line we already searched for `\n`;
+/// - `used`: how much memory the unfinished request takes.
 ///
 /// Each input byte is examined once, so parsing is O(n) however the input is
 /// chunked. (The simpler alternative, re-parsing the whole buffer from the
@@ -132,6 +140,7 @@ pub struct Parser {
     stack: Vec<(usize, Vec<Frame>)>,
     bulk_len: Option<usize>,
     scanned: usize,
+    used: usize,
 }
 
 impl Parser {
@@ -168,10 +177,21 @@ impl Parser {
                     None => continue, // header consumed, keep going
                 }
             };
+            self.take_memory(size_of::<Frame>())?;
             if let Some(done) = self.complete(frame) {
+                self.used = 0;
                 return Ok(Some(done));
             }
         }
+    }
+
+    /// Count `bytes` towards the limit for one request.
+    fn take_memory(&mut self, bytes: usize) -> Result<(), ProtocolError> {
+        self.used += bytes;
+        if self.used > MAX_REQUEST_MEMORY {
+            return Err(ProtocolError::RequestTooLarge);
+        }
+        Ok(())
     }
 
     /// Take one line off `buf`, without its line ending. `had_cr` says whether
@@ -217,6 +237,7 @@ impl Parser {
         }
 
         let body = line.slice(1..);
+        self.take_memory(body.len())?;
         let frame = match prefix {
             Some(b'+') => Frame::Simple(body),
             Some(b'-') => Frame::Error(body),
@@ -227,6 +248,9 @@ impl Parser {
                     return Err(ProtocolError::InvalidBulkLength);
                 }
                 n => {
+                    // Counted now, so that we never wait for a payload that
+                    // we would refuse.
+                    self.take_memory(n as usize)?;
                     self.bulk_len = Some(n as usize);
                     return Ok(None);
                 }
@@ -314,6 +338,8 @@ pub(crate) fn parse_int(s: &[u8]) -> Result<i64, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB: usize = 1 << 20;
 
     fn bulk(s: &str) -> Frame {
         Frame::Bulk(Bytes::copy_from_slice(s.as_bytes()))
@@ -440,6 +466,7 @@ mod tests {
         assert_eq!(parse_all(b"$x\r\n"), Err(InvalidBulkLength));
         assert_eq!(parse_all(b"$536870913\r\n"), Err(InvalidBulkLength));
         assert_eq!(parse_all(b"*-5\r\n"), Err(InvalidArrayLength));
+        assert_eq!(parse_all(b"*2147483647\r\n"), Err(InvalidArrayLength));
         assert_eq!(parse_all(b"$3\r\nabcX\r\n"), Err(ExpectedCrlf));
         assert_eq!(parse_all(b"+OK\n"), Err(ExpectedCrlf));
         assert_eq!(parse_all(b"*1\r\nPING\r\n"), Err(InvalidType(b'P')));
@@ -457,9 +484,44 @@ mod tests {
     #[test]
     fn huge_array_header_does_not_preallocate() {
         let mut p = Parser::new();
-        let mut buf = BytesMut::from(&b"*2147483647\r\n"[..]);
+        let mut buf = BytesMut::from(format!("*{MAX_ARRAY_LEN}\r\n").as_bytes());
         assert_eq!(p.parse(&mut buf), Ok(None));
         assert!(p.stack[0].1.capacity() <= MAX_PREALLOC);
+    }
+
+    #[test]
+    fn refuses_a_request_that_needs_too_much_memory() {
+        // Tiny elements, a few bytes each, but not on our side.
+        let mut p = Parser::new();
+        p.used = MAX_REQUEST_MEMORY - 11 * size_of::<Frame>();
+        let mut buf = BytesMut::from(format!("*100\r\n{}", ":1\r\n".repeat(10)).as_bytes());
+        assert_eq!(p.parse(&mut buf), Ok(None));
+        buf.extend_from_slice(b":1\r\n");
+        assert_eq!(p.parse(&mut buf), Err(ProtocolError::RequestTooLarge));
+
+        // Large elements are refused before they arrive.
+        let mut p = Parser::new();
+        let mut buf = BytesMut::from(format!("*3\r\n$1\r\nk\r\n${MIB}\r\n").as_bytes());
+        buf.extend_from_slice(&vec![b'x'; MIB]);
+        buf.extend_from_slice(format!("\r\n${MAX_BULK_LEN}\r\n").as_bytes());
+        assert_eq!(p.parse(&mut buf), Err(ProtocolError::RequestTooLarge));
+
+        // The limit is per request, not per connection.
+        let mut p = Parser::new();
+        for _ in 0..3 {
+            p.used = MAX_REQUEST_MEMORY - 1000;
+            let mut buf = BytesMut::from(&b"*1\r\n$4\r\nPING\r\n"[..]);
+            assert!(p.parse(&mut buf).unwrap().is_some());
+            assert_eq!(p.used, 0);
+        }
+    }
+
+    #[test]
+    fn the_largest_value_with_the_largest_key_fits() {
+        let mut p = Parser::new();
+        let key = "k".repeat(64 * 1024);
+        let request = format!("*5\r\n$3\r\nSET\r\n$65536\r\n{key}\r\n${MAX_BULK_LEN}\r\n");
+        assert_eq!(p.parse(&mut BytesMut::from(request.as_bytes())), Ok(None));
     }
 
     #[test]
