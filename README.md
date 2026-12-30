@@ -4,8 +4,9 @@
 
 A replicated key-value database written from scratch in Rust. It speaks the
 Redis protocol, so `redis-cli` and Redis client libraries can talk to it. The
-storage engine, log format, snapshots and replication are all in this repo, with
-no database or consensus library underneath.
+storage engine, log format, snapshots (copies of the whole database on disk) and
+replication are all in this repo, with no database library underneath, and none for
+keeping servers in agreement.
 
 It is a learning project, not a replacement for Redis.
 
@@ -46,13 +47,16 @@ docker compose down --volumes
 
 - **Commands:** `PING`, `GET`, `SET [EX seconds]`, `DEL`, `EXISTS`, `EXPIRE`, `TTL`,
   `DBSIZE`, `INFO`.
-- **Keeps what it acknowledges.** Every write goes to a checksummed log and is
-  fsynced before the client gets its OK. Writes that arrive together share one
-  fsync.
+- **Keeps what it acknowledges.** Every write goes to a log, with a checksum to
+  notice damage, and is fsynced (forced onto the disk) before the client gets its
+  OK. Writes that arrive together share one fsync.
 - **Restarts quickly.** Background snapshots keep the log short.
-- **Uses all cores.** Keys are split over 64 locks.
-- **Replicates.** Followers stream the leader's log, answer reads, and catch up by
-  themselves after an outage.
+- **Uses all cores.** Keys are split over 64 maps (shards), each with its own lock.
+- **Replicates.** One server, the leader, takes writes. Followers copy its log as it
+  grows, answer reads, and catch up by themselves after an outage.
+
+RESP is the name of the Redis protocol, and the write-ahead log is the file every
+change goes to first:
 
 ```text
  client ──▶ RESP parser ──▶ 64 locked maps ──▶ reply, once the write is durable
@@ -73,10 +77,13 @@ tables, and what limits each number.
 | | |
 |---|---|
 | `kill -9` while writing, 1,000 times | 0 acknowledged writes lost |
-| Leader killed and a follower promoted, 1,000 times | every new leader had a gap-free prefix of each client's writes |
+| Leader killed and a follower promoted, 1,000 times | every new leader had each client's writes up to some point, without gaps |
 | Reopening after 5M writes to 1M keys (Mac) | 93 ms with a snapshot, 1,145 ms without |
 | One lock vs 64 (Linux, 128 clients, pipelined, 80% reads) | 0.58M vs 2.9M commands/s |
 | Delay before a follower shows a write (same machine) | 0.07–0.28 ms (median) |
+
+"Pipelined" means a client sends many commands (here 16) without waiting for each
+reply.
 
 Against Redis with 50 clients, on Linux (Redis not saving to disk; rkv writing its
 log without fsync):
@@ -96,9 +103,9 @@ comes from.
 - **No automatic failover.** A person promotes a follower, with
   [this guide](docs/FAILOVER.md). Nothing stops two leaders from running if the
   guide's first step is skipped.
-- **A failover can lose the newest acknowledged writes,** because the leader doesn't
-  wait for followers. 403 of the 1,000 test failovers lost at least one; the
-  worst lost 8,085.
+- **A failover can lose the newest acknowledged writes,** those the client got an OK
+  for, because the leader doesn't wait for followers. 403 of the 1,000 test
+  failovers lost at least one; the worst lost 8,085.
 - **No passwords or encryption.** Keep it on a private network.
 - **All data must fit in memory,** as in Redis.
 

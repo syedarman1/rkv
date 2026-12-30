@@ -1,8 +1,8 @@
 # Failover guide
 
 rkv never switches leaders by itself. When the leader is gone, promote a
-follower by hand. In these examples the leader is `db1` and the followers are
-`db2` and `db3`, all on port 6380.
+follower (make it the new leader) by hand. That is a failover. In these examples
+the leader is `db1` and the followers are `db2` and `db3`, all on port 6380.
 
 ## Normal setup
 
@@ -65,9 +65,10 @@ leader again without checking that it has everything.
 
 ## What you can lose
 
-Writes the old leader acknowledged but hadn't sent yet. On a healthy network
-that is the last few milliseconds. If the old leader's disk is fine, restarting
-it instead of failing over loses nothing (with `--fsync always` or `batch`).
+Writes the old leader acknowledged (told a client "OK") but hadn't sent to a
+follower yet. On a healthy network that is the last few milliseconds. If the old
+leader's disk is fine, restarting it instead of failing over loses nothing (with
+`--fsync always` or `batch`).
 
 ## If a follower won't start as leader
 

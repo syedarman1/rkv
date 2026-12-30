@@ -6,6 +6,26 @@ overview describes the code as it is now.
 
 ## Overview
 
+### Words used here
+
+| Word | Meaning |
+|---|---|
+| Log, or WAL (write-ahead log) | the file every change is written to before the client gets an answer |
+| fsync | asks the OS to put a file's data on the disk, and waits until it is there |
+| Durable | sure to survive a crash. Surviving a power loss as well takes an fsync |
+| Acknowledge | tell the client its write succeeded |
+| Page cache | the OS's in-memory copy of files; a normal write lands here first |
+| Snapshot | a copy of the whole database in one file, so older log can be deleted |
+| Segment | one of the files the log is split into |
+| Sequence number | the number of a write: 1, 2, 3, ... |
+| Shard | one of the 64 separate maps the keys are split over, each with its own lock |
+| Leader, follower | the server that takes writes, and one that keeps a live copy of it |
+| Failover | a follower takes over from a lost leader |
+| CRC | a checksum: a number computed from some bytes, to notice if they get damaged |
+| RESP | the protocol Redis clients and servers speak |
+| Pipelining | sending many commands without waiting for each reply |
+| p50, p99 | half of the requests took longer than p50 (the median), 1 in 100 longer than p99 |
+
 ### Where things are
 
 | Code | What it does |
@@ -37,12 +57,12 @@ overview describes the code as it is now.
 - **No reply before the write is durable,** as far as `--fsync` promises.
 - **Every change has a number,** without gaps. Recovery, snapshots and followers
   all say "everything up to number N".
-- **Log records are absolute:** "set to this", "expires at this time". Replaying one
-  twice changes nothing.
+- **Log records say what the result is,** not how to change it: "set to this",
+  "expires at this time". Replaying one twice changes nothing.
 - **When in doubt, refuse.** Damaged files stop the server from starting, rather than
   losing data silently.
 
-## M0: repo setup and Rust ramp-up
+## M0: repo setup and learning Rust
 
 ### Layout
 
@@ -50,55 +70,57 @@ A Cargo workspace with three crates:
 
 | Crate        | Kind    | Holds                                              |
 |--------------|---------|----------------------------------------------------|
-| `rkv-core`   | library | the engine: store, WAL, snapshots, TTL             |
-| `rkv-server` | lib+bin | TCP, RESP protocol, commands, replication          |
-| `rkv-bench`  | binary  | load generator and latency histograms              |
+| `rkv-core`   | library | the engine: store, WAL, snapshots, key expiry      |
+| `rkv-server` | library + program | TCP, RESP protocol, commands, replication |
+| `rkv-bench`  | programs | sends load and measures how long things take      |
 
-The engine has no networking code, and the server has no storage code. That
-split lets us test the engine without sockets.
-`rkv-server` is a library plus a thin `main.rs`, so integration tests can start
-a real server on port 0 (any free port) inside the test process.
+The engine has no networking code, and the server has no storage code. That split lets
+us test the engine without a network. `rkv-server` is a library plus a thin `main.rs`,
+so integration tests can start a real server on port 0 (any free port) inside the test
+process.
 
 Dependency versions are declared once in the root `[workspace.dependencies]`.
-Lints are shared too: `unsafe_code = "forbid"`, and CI fails on any clippy
-warning.
+So are the compiler's extra checks: `unsafe_code = "forbid"`, and CI fails on any
+warning from clippy, Rust's code checker.
 
-### Warm-up: what each piece teaches
+### What each piece teaches about Rust
 
 **Ownership: moving vs. borrowing** (`rkv-core/src/store.rs`)
 
 Every value has exactly one owner, and it is freed when the owner goes out of
-scope. There is no GC and no manual `free`.
+scope. There is no garbage collector and no manual `free`.
 
-- *Moving* hands over ownership. `Store::set(key: Vec<u8>, value: Vec<u8>)`
-  takes its arguments by value. After the call the caller's variable is
-  unusable (it fails to compile), and the store owns the heap buffer. No bytes
-  are copied; only the 24-byte `Vec` header (pointer, length, capacity) moves.
-  The test `values_are_moved_not_copied` checks that the pointer is unchanged.
-- *Borrowing* lends access without giving up ownership. `get(&self, key: &[u8])
-  -> Option<&[u8]>` borrows the key and returns a reference into the map. The
-  rule: any number of shared borrows (`&T`) **or** exactly one mutable borrow
-  (`&mut T`) at a time, never both. That is why the compiler won't let you call
-  `set` while you still hold a value returned by `get`. This rule is how Rust
-  rules out data races and use-after-free at compile time.
+- *Moving* hands over ownership. `Store::set` takes its key and value (`Bytes`) by
+  value. After the call the caller's variables are unusable (it fails to compile), and
+  the store owns them. The data itself isn't copied; only the small `Bytes` handle
+  that points to it moves. The test `values_are_shared_not_copied` checks that the
+  pointer is unchanged.
+- *Borrowing* lends access without giving up ownership. `Store::get` borrows the
+  store (`&self`) and the key (`&[u8]`). The rule: any number of shared borrows
+  (`&T`) **or** exactly one mutable borrow (`&mut T`) at a time, never both. That
+  is why the compiler won't let you call `set`, which needs `&mut self`, while
+  something still borrows from the store, such as a loop over `iter`. This rule
+  is how Rust rules out, at compile time, two threads changing the same data at
+  once and code using memory that was already freed.
 - When to pick which: borrow when you only need to look (`get`, `del`, lookups).
   Take ownership when you are going to store the data (`set`).
 
 **Error handling with `Result`** (`rkv-core/src/error.rs`)
 
-Fallible functions return `Result<T, E>`. `?` propagates an `Err` to the caller,
-like a `throw`, but it is visible in the signature. Libraries define a typed
+Functions that can fail return `Result<T, E>`. `?` passes an `Err` up to the caller,
+like a `throw`, but the function's signature shows it. Libraries define an
 error enum (here with `thiserror`) so callers can match on the cases. The
-binary uses `anyhow`, which wraps any error and adds context strings, because
+server program uses `anyhow`, which wraps any error and adds context strings, because
 at the top level we only report errors; we don't branch on them.
 
 **Traits** (`Store`)
 
-A trait is an interface. The server will depend on `Store`, not on
-`MemStore`. (M4 turned out not to need more stores: sharding is many
-`MemStore`s, each behind its own lock.)
+A trait is an interface. `Store` was meant to have several implementations, but
+M4 turned out not to need them: `MemStore` is still the only one, and sharding is
+many `MemStore`s, each behind its own lock.
 
-**Async and `Arc<Mutex<T>>`** (`rkv-server/src/lib.rs`)
+**Async and `Arc<Mutex<T>>`** (tasks in `rkv-server/src/lib.rs`, locks in
+`rkv-core/src/engine.rs`)
 
 - tokio runs many lightweight tasks on a few OS threads. `listener.accept()
   .await` hands the thread back to the runtime while it waits, so one thread
@@ -106,14 +128,15 @@ A trait is an interface. The server will depend on `Store`, not on
 - `tokio::spawn` requires the task to own its data (`'static`), because the
   task may outlive the function that spawned it. So each task gets its own
   `Arc` clone, moved in with `async move`.
-- `Arc` = shared ownership across threads (an atomic reference count). It only
-  gives shared, read-only access. `Mutex` adds safe mutation: `lock()` returns
-  a guard, and the lock is released when the guard is dropped.
+- `Arc` = shared ownership across threads. It counts its owners, and frees the data
+  when the last one is gone. It only gives shared, read-only access. `Mutex` adds safe
+  mutation: `lock()` returns a guard, and the lock is released when the guard is
+  dropped.
 - We use `std::sync::Mutex` because the lock is never held across an `.await`.
-  Holding a std lock across an `.await` can stall the runtime thread (and the
-  compiler will reject it if the guard is `!Send` in a spawned task). For hot
-  counters, `AtomicU64` would beat a mutex. That's a measurement for M4, not a
-  guess for now.
+  Holding one across an `.await` can stall the thread, and every task on it. In
+  a spawned task the compiler rejects it, because the guard is `!Send`: it may
+  not move to another thread. For a counter that changes very often, `AtomicU64`,
+  a number that threads can change without a lock, would beat a mutex.
 
 ### Testing
 
@@ -122,7 +145,8 @@ A trait is an interface. The server will depend on `Store`, not on
   echo, a 100 KB payload bigger than the 4 KB read buffer, and 16 concurrent
   clients checking the shared counters. The large-payload client writes and
   reads concurrently (`into_split` + `join!`). Writing everything before
-  reading can deadlock once both sides' socket buffers fill up.
+  reading can leave both sides waiting for each other forever, once the buffers
+  between them fill up.
 - CI runs `fmt --check`, `clippy -D warnings`, and the tests on Ubuntu and
   macOS.
 
@@ -137,86 +161,89 @@ outbuf ◄──Frame::encode── reply Frame ◄─────────�
    └──one write_all per batch──► socket
 ```
 
-### Decision: an incremental state-machine parser
+### Decision: a parser that remembers where it was
 
 TCP delivers a byte stream, so one `read` can return half a command or many
-commands. Two ways to handle that:
+commands. (A frame is one complete RESP value, such as a command or a reply.) Two
+ways to handle that:
 
 1. **Re-parse from the start** on every read until a whole frame is there.
-   It's simple and stateless, but a big array arriving in small pieces gets
-   rescanned on every read, which is O(n²).
-2. **Keep parser state across reads** (chosen). The parser consumes complete
-   tokens (a header line or a bulk payload) as soon as they arrive. It
+   It's simple, with nothing to remember, but a big array arriving in small
+   pieces is scanned again on every read. That is O(n²): twice the size takes
+   four times the work.
+2. **Remember the position between reads** (chosen). The parser takes in each
+   complete piece (a header line, or the contents of a bulk string, RESP's type
+   for strings that can hold any bytes) as soon as it arrives. It
    remembers which arrays are still open (a stack of `(remaining, items)`),
-   whether it is waiting for a bulk payload (`bulk_len`), and how far it has
+   whether it is waiting for a bulk string's contents (`bulk_len`), and how far it has
    already searched for `\n` (`scanned`). Every byte is looked at once, so
-   it's O(n) however the input is chunked.
+   it's O(n), work in step with the size, however the input is split up.
 
 The parser is not recursive. Nested arrays live on an explicit stack, so
 depth is a number we check (`MAX_DEPTH = 32`), and malicious input can't
-overflow the call stack.
+overflow the call stack and crash the server.
 
-**Limits**, so a client can't make us allocate unbounded memory: lines ≤ 64
-KiB (checked before the newline arrives), bulk strings ≤ 512 MiB (both Redis's
-defaults), depth ≤ 32, and an announced array length never pre-allocates more
-than 1024 slots. `*2147483647\r\n` costs nothing until elements actually
-arrive. On a protocol error the server sends `-ERR Protocol error: ...` and
-closes the connection, like Redis does; after malformed bytes we can't tell
-where the next command starts.
+**Limits**, so a client can't make us use unlimited memory: lines ≤ 64 KiB (checked
+before the newline arrives), bulk strings ≤ 512 MiB (both Redis's defaults), depth ≤
+32, and an announced array length never reserves memory for more than 1024 slots in
+advance. `*2147483647\r\n` costs nothing until elements actually arrive. On a protocol
+error the server sends `-ERR Protocol error: ...` and closes the connection, like
+Redis does; after malformed bytes we can't tell where the next command starts.
 
 **Inline commands** (`PING\r\n`) are supported at the top level, because
 `redis-benchmark`'s PING_INLINE test and `nc` use them. Quoting inside inline
 commands isn't supported; real clients always send RESP arrays.
 
-### Decision: zero-copy parsing, but copy on SET
+### Decision: don't copy while parsing, but copy on SET
 
-Bulk payloads come out of the parser as `Bytes` slices of the read buffer (no
+Bulk strings come out of the parser as `Bytes` slices of the read buffer (no
 copy; a test checks the pointer). That's right for short-lived arguments.
 Storing those slices in the map would be wrong: a `Bytes` keeps its whole
-underlying allocation alive, so a 3-byte value would pin the whole multi-KB
+underlying buffer in memory, so a 3-byte value would hold on to the whole multi-KB
 read buffer it arrived in, for as long as the key exists. SET therefore copies
-the key and value into their own allocations. That's one small `memcpy` per
-write in exchange for no hidden memory overhead. GET stays zero-copy: the
-reply is a clone of the stored `Bytes`, which is a reference-count increment.
+the key and value into their own memory. That's one small copy per
+write in exchange for no hidden memory use. GET still copies nothing: the
+reply is a clone of the stored `Bytes`, which only adds one to its count of owners.
 
 This is also why `Store::get` now returns an owned `Bytes` instead of
-`&[u8]`: the store sits behind a lock, and a borrowed `&[u8]` can't outlive
-the lock guard.
+`&[u8]`: the store sits behind a lock, and a borrowed `&[u8]` can't be used after
+unlocking.
 
 ### Decision: one `RwLock<HashMap>` to start
 
-As the brief says: start simple, measure, then change. `std::sync::RwLock`
-(not tokio's) because `Command::execute` is synchronous. The guard can't be
-held across an `.await`, so the cheaper OS-level lock is safe. Reads share the
-lock; SET and DEL take it exclusively. The first benchmarks already show where
-this breaks: pipelined SETs from 50 connections queue on the one write lock
-(see RESULTS.md). That's the input to M4.
+Start simple, measure, then change. An `RwLock` lets in many readers or one writer.
+`std::sync::RwLock` (not tokio's) because `Command::execute` is synchronous. The guard
+can't be held across an `.await`, so the cheaper OS-level lock is safe. Reads share
+the lock; SET and DEL take it exclusively. The first benchmarks already show where
+this breaks: pipelined SETs from 50 connections queue on the one write lock (see
+RESULTS.md). That's the input to M4.
 
 ### Smaller decisions
 
 - **Reply batching.** The connection loop runs every complete request in the
   buffer, encodes all the replies into `outbuf`, then makes one `write_all`.
-  A 16-deep pipeline costs one write syscall, not 16.
-- **`TCP_NODELAY`.** Otherwise Nagle's algorithm can hold a small reply back
-  waiting to batch it, adding latency to request/response traffic.
+  16 pipelined commands cost one write system call, not 16.
+- **`TCP_NODELAY`.** Otherwise the OS can hold a small reply back to send it
+  together with later ones (Nagle's algorithm), and the client waits longer.
 - **Redis-compatible errors.** `ERR wrong number of arguments for 'get'
   command`, `ERR unknown command ...`, so existing clients and tools behave.
-- **Known divergence: empty keys.** Redis accepts `SET "" v`; rkv rejects it
-  (`ERR key must not be empty`). This was kept from the M0 warm-up and can be
+- **Known difference: empty keys.** Redis accepts `SET "" v`; rkv rejects it
+  (`ERR key must not be empty`). This was kept from M0 and can be
   revisited if a client ever needs it.
 - **Command parsing with slice patterns.** `match args.as_slice() { [key, value]
-  => ... }` checks the arity and binds the arguments in one step.
+  => ... }` checks the number of arguments and names them in one step.
 
 ### Testing
 
 35 tests in total:
-- **Parser, 13 unit tests:** every type, nesting, binary-safe bulks, integer
+- **Parser, 13 unit tests:** every type, nesting, strings with any bytes, integer
   edges (`i64::MIN`/`MAX`, overflow), pipelining, byte-at-a-time input, inline
-  commands, each error case, the pre-allocation cap, zero-copy.
-- **Parser, 4 property tests** (proptest, 2,000 cases each): encode→parse
-  round-trips any frame; chunking the input at random points gives the same
-  frames; random bytes never panic; valid RESP with one corrupted byte never
-  panics.
+  commands, each error case, the limit on memory reserved in advance, and that
+  nothing is copied.
+- **Parser, 4 property tests** (rules checked on random input made by proptest, 2,000
+  cases each): encoding and then parsing any frame gives it back; splitting the input
+  at random points gives the same frames; random bytes never panic; valid RESP with
+  one corrupted byte never panics.
 - **Commands, 4 unit tests,** including that SET copies out of the read
   buffer.
 - **Server, 8 integration tests over real TCP:** every command with exact
@@ -230,10 +257,13 @@ this breaks: pipelined SETs from 50 connections queue on the one write lock
 
 ### Write path
 
+(M4 changed two things here: each shard has its own lock, and with `never` the record
+goes into the buffer too, which the connection writes out just before replying.)
+
 ```
 SET k v ─► engine write lock ─► seq = next_seq ─► log record ─► apply to map ─► unlock
                                                       │
-              always/batch: memcpy into pending buffer │  never: write() to file now
+              always/batch: copy into pending buffer   │  never: write() to file now
                                                       ▼
                        log thread: write() whole buffer ─► fsync ─► publish "durable ≤ seq"
                                                                           │
@@ -241,25 +271,26 @@ connection: await wait_durable(highest seq in this batch) ◄──────�
 ```
 
 **Log before apply.** The map never contains a change the log doesn't, so
-replaying the log rebuilds the map exactly. A write that fails to log is
-never applied and never acknowledged.
+replaying the log rebuilds the map exactly. Here "the log" includes the buffer in
+memory. If writing that to disk fails, the write is never acknowledged, and the
+server takes no more writes.
 
-**No ack before durability.** The connection runs every request in its read
-buffer, waits once for the highest sequence number in the batch, then sends
-all replies. If durability fails, it hangs up without replying: the client
-sees an error and must treat those writes as unknown, which is the truth.
+**No reply before the write is durable.** The connection runs every request in its
+read buffer, waits once for the highest sequence number in the batch, then sends all
+replies. If durability fails, it hangs up without replying: the client sees an error
+and must treat those writes as unknown, which is the truth.
 
 **Known gap: reads can see writes that aren't durable yet.** A GET from
 another client can return a value whose fsync hasn't finished; if the power
 fails then, that value is gone even though someone read it. Redis has the same
-behaviour. Fixing it means making reads wait for the durable watermark too, at
-a latency cost. It's recorded here, not fixed.
+behaviour. Fixing it means making reads wait until what they saw is durable too,
+which would slow them down. It's recorded here, not fixed.
 
 ### Record format
 
 ```
-file   = "RKVWAL" 0x00 0x01  record*          (8-byte magic; last byte = version)
-record = len:u32  crc:u32  body               (little-endian)
+file   = "RKVWAL" 0x00 0x01  record*          (8 bytes to mark the file; last = version)
+record = len:u32  crc:u32  body               (little-endian: lowest byte first)
 body   = seq:u64  op:u8  key_len:u32 key  [val_len:u32 val]     op 1 = SET, 2 = DEL
 ```
 
@@ -268,20 +299,20 @@ body   = seq:u64  op:u8  key_len:u32 key  [val_len:u32 val]     op 1 = SET, 2 = 
 - The CRC covers the body. `len` isn't covered, but a corrupted `len` makes
   the CRC check run over the wrong bytes and fail anyway.
 - Sequence numbers rise by exactly one per record. Recovery checks this, and
-  Replication (M5) streams the log by sequence number.
-- `expire_at` from the brief arrives in M3 as a new op, which the version byte
-  and op byte leave room for.
+  replication (M5) uses them to know which records a follower still needs.
+- M3 added two more ops, for expiry times: 3 = SET with an expiry, 4 = EXPIRE. The
+  op byte had room for them.
 
-### Recovery: torn tail vs. corruption
+### Recovery: a write cut off by a crash, or real damage?
 
-A process crash can only damage the **last** record (a torn write), so recovery
-cuts that off and continues. Damage anywhere else isn't a crash; it's a bad disk, a
-bug, or a hand-edited file. Truncating there would silently drop acknowledged
-writes that come after it, so rkv refuses to start and reports the byte
-offset. A bad record counts as a torn tail only if the file ends inside it,
-it fails its CRC and ends exactly at EOF, or everything after it is zero bytes
-(some filesystems extend a file with zeros before the data lands). The
-truncation is itself fsynced before new appends start.
+A process crash can only damage the **last** record (a "torn write"), so recovery cuts
+that off and continues. Damage anywhere else isn't a crash; it's a bad disk, a bug, or
+a hand-edited file. Cutting the log off there would silently drop acknowledged writes
+that come after it, so rkv refuses to start and reports the byte offset. A bad record
+counts as a torn write only if the file ends inside it, it fails its CRC and ends
+exactly where the file does, or everything after it is zero bytes (some filesystems
+extend a file with zeros before the data lands). The cut is itself fsynced before new
+records are added.
 
 **A bug in the first version:** each record starts with its length, and the
 checksum doesn't cover it. One flipped bit there could make a record in the
@@ -293,85 +324,87 @@ didn't change. One case is left: damage to the contents of the very last record
 looks exactly like a torn write, and that one record is dropped.
 
 The WAL file's directory is fsynced after the file is created. Otherwise a
-crash right after creation can lose the directory entry, and the whole log
-with it.
+crash right after creation can lose the file's name in the directory, and the whole
+log with it.
 
 ### Decision: three fsync policies, one mechanism
 
-| Policy | Ack means | Mechanism |
+| Policy | An OK means | How |
 |---|---|---|
 | `always` (default) | record is on disk | log thread writes + fsyncs as soon as anything is pending |
 | `batch` | record is on disk | same, but sleeps `--fsync-interval-ms` first to gather more |
-| `never` | record reached the OS | `write()` inline, no fsync |
+| `never` | record reached the OS | the connection calls `write()` before it replies, no fsync |
 
 **Group commit.** `always` doesn't mean one fsync per write; it means no
 write is acknowledged before an fsync that covers it. One fsync covers every
 record that arrived while the previous fsync ran, so under load many writes
 share each fsync. That's how PostgreSQL and MySQL do it. Measured on the Mac:
-50 clients get 30× the throughput of one client at 1.4× the median latency.
+50 clients get 30× the writes per second of one client, and each write takes
+1.4× as long (median).
 
 **`batch` turned out to be pointless here.** With clients that wait for their
 reply, group commit already batches. Sleeping before each fsync only adds
 latency, and `batch` lost to `always` on every measurement on both machines
 (RESULTS.md). It's kept to show the comparison. It would only earn its place
-if fsyncs were far more expensive, or if limiting IOPS mattered more than
-latency.
+if fsyncs were far more expensive, or if the number of disk operations mattered
+more than how long a write takes.
 
 ### Decision: a dedicated log thread (found by measuring)
 
-The first version did the `write()` under the engine lock and only the fsync
-on a background thread. Group commit barely worked: 2,370 ops/s at 50
-clients, p99 44 ms. A probe (`rkv-bench --bin write-during-fsync`) showed why.
-On macOS, `write()` to a file stalls while another thread fsyncs it (p99 about
-3 ms instead of about 100 µs). The stalled writer held the engine lock, so
-every connection, readers included, waited on the disk. Those were tokio
-runtime threads, so the whole server stalled.
+The first version did the `write()` under the engine lock and only the fsync on a
+background thread. Group commit barely worked: 2,370 ops/s at 50 clients, p99 44 ms. A
+small test program (`rkv-bench --bin write-during-fsync`) showed why. On macOS,
+`write()` to a file stalls while another thread fsyncs it (p99 about 3 ms instead of
+about 100 µs). The stalled writer held the engine lock, so every connection, readers
+included, waited on the disk. Those were the few threads that tokio runs all
+connections on, so the whole server stalled.
 
-The fix: for `always`/`batch`, writers only `memcpy` the encoded record into
-a shared buffer under the lock. A dedicated OS thread swaps the buffer out
-(double-buffered, no reallocation), writes it with one `write()`, fsyncs, and
-publishes the new watermark on a `tokio::sync::watch` channel. Connections
-`await` that, so no runtime thread ever blocks on disk. The result, measured
-back to back: 10,000+ ops/s with p99 7 ms, versus 2,500–3,800 ops/s with
-p99 36–42 ms. On Linux in Docker, writes didn't stall behind fsync at all,
-which is why the problem only showed up on the Mac. Benchmarking on two
-operating systems caught it.
+The fix: for `always`/`batch`, writers only copy the encoded record into a shared
+buffer under the lock. A dedicated OS thread swaps that buffer for an empty one (the
+two take turns, so no new memory is needed), writes it with one `write()`, fsyncs, and
+announces "durable up to number N" on a `tokio::sync::watch` channel. Connections
+`await` that, so none of tokio's threads ever waits for the disk. The result, measured
+back to back: 10,000+ ops/s with p99 7 ms, versus 2,500–3,800 ops/s with p99 36–42 ms.
+On Linux in Docker, writes didn't stall behind fsync at all, which is why the problem
+only showed up on the Mac. Benchmarking on two operating systems caught it.
 
 It's an OS thread, not a tokio task, because `write` and fsync are blocking
-syscalls that take milliseconds. `never` keeps writing inline: with no fsync
-running there is nothing to stall behind, and a thread hop would only add
-latency.
+system calls: they hold up their thread, for milliseconds. `never` has no log
+thread: with no fsync running there is nothing to stall behind, and switching threads
+would only add time. The connection writes the buffer out itself (since M4, once per
+batch of requests; before that, once per SET).
 
 ### Decision: stop accepting writes after any WAL failure
 
-After a failed fsync, Linux may already have dropped the dirty pages and
-marked them clean, so a retry can "succeed" with the data gone (PostgreSQL's
-fsyncgate, 2018). After a failed `write()`, a partial record may be in the
+After a failed fsync, Linux may already have thrown away the data it couldn't
+write, so a retry can "succeed" with the data gone (PostgreSQL hit this in 2018,
+known as "fsyncgate"). After a failed `write()`, a partial record may be in the
 file. In both cases the engine sets a `failed` flag, every waiting connection
-is disconnected without an ack, and every later write gets an error. A
-restart replays the log from disk, which is the source of truth.
+is disconnected without an OK, and every later write gets an error. A
+restart replays the log from disk, and what is there is what counts.
 
 ### Testing
 
-- **WAL, 10 unit tests:** round-trips, cutting the log at **every byte
-  offset** (always recovers exactly the complete records), zero-filled tails,
-  torn final record vs. mid-log corruption vs. sequence gaps, on-disk
-  truncation and continued appends, a torn magic header, a foreign file.
+- **WAL, 10 unit tests:** writing records and reading them back, cutting the log at
+  **every byte offset** (always recovers exactly the complete records), zeros at the
+  end, a torn last record, damage in the middle, missing sequence numbers, cutting a
+  file on disk and adding to it again, a file cut off in its first 8 bytes, a file
+  that isn't a log.
 - **Engine, 4 tests + 2 property tests:** reopen under every policy,
   concurrent writers under every policy, invalid keys never logged. Property
   tests (200 cases each): replaying the WAL rebuilds exactly the in-memory
   state, and **cutting the log at a random byte recovers a state that existed
   at some point in the history**.
-- **Crash harness** (`crates/rkv-server/tests/crash.rs`): the real binary,
-  4 writer clients, SIGKILL at a random moment, restart, check every key
+- **Crash test** (`crates/rkv-server/tests/crash.rs`): the real server,
+  4 writer clients, `kill -9` at a random moment, restart, check every key
   against the exact state after each client's last acknowledged op. 200
   runs × 3 policies on the Mac, plus 200 on Linux: 0 acknowledged writes
-  lost. CI runs 10 cycles on every push. The harness was checked against a
+  lost. CI runs 10 cycles on every push. The test was checked against a
   deliberately broken WAL, and it failed on the first run.
-- **Limits of the harness:** `kill -9` tests process crashes. The kernel
-  survives, so page-cache data survives, and that's why `never` passes too.
-  Power-loss testing (a VM reset or a fault-injecting filesystem) is a
-  stretch goal.
+- **Limits of the crash test:** `kill -9` tests process crashes. The OS keeps
+  running, so data in its page cache survives, and that's why `never` passes too.
+  Testing power loss needs a virtual machine that can be cut off, or a filesystem
+  that fails on purpose. That is not done.
 
 ## M3: snapshots and key expiry
 
@@ -400,20 +433,21 @@ destroy each other's data. The OS releases it even after `kill -9`.
 2. **Without the lock:** write a `.tmp` file, fsync, rename, fsync the directory.
 3. Delete older snapshots and the segments up to S.
 
-The rename is the commit point. Before it, the old snapshot and full log are
+The rename is the moment the new snapshot takes over. Before it, the old snapshot and full log are
 intact; after it, the new snapshot covers everything step 3 deletes. If a
 snapshot fails (say, a full disk), the log is kept and the next try comes later.
 
 ### Decision: copy handles under the lock
 
-- **Redis forks**, and the OS copies memory pages lazily. That isn't an option
+- **Redis forks:** it makes a copy of its own process, and the OS copies each piece
+  of memory only when one of the two changes it. That isn't an option
   here: forking a multi-threaded Rust process is unsafe, and this workspace
   forbids `unsafe`.
 - **Writing the file under the lock** would block every write for the whole
   snapshot, not just the copy.
-- **Copying handles** works because values are immutable `Bytes`: a handle is a
-  pointer plus a reference count. Overwriting a key replaces the map's handle,
-  and the snapshot's handle keeps the old value alive.
+- **Copying handles** works because values are `Bytes`, which never change: a handle
+  is a pointer to the data, which counts its owners. Overwriting a key replaces the
+  map's handle, and the snapshot's handle keeps the old value alive.
 
 The cost is a pause that grows with the number of keys (RESULTS.md has it at
 1M). (M4 split the map into shards, which split the pause too.) Memory
@@ -435,8 +469,8 @@ and not saying so.
 
 ### Expiry
 
-- **Absolute times.** `SET k v EX 10` is logged as "expires at <Unix ms>". A
-  relative time would restart the countdown on every replay.
+- **Points in time, not countdowns.** `SET k v EX 10` is logged with the moment it
+  expires, in Unix milliseconds. A countdown would start again on every replay.
 - **Two steps.** Reads compare the expiry with the clock, so an expired key
   disappears on time. A background thread frees the memory: 20 random keys, ten
   times a second, repeating at once while more than a quarter were expired
@@ -444,7 +478,8 @@ and not saying so.
   Redis does.
 - **Picking random keys.** A `HashMap` can't do that cheaply, so the store
   keeps a `Vec` of the keys that have an expiry, and each entry knows its slot.
-  Removing one is O(1): swap in the last element and update its slot.
+  Removing one is quick however many there are: swap in the last element and
+  update its slot.
 - **Removals weren't logged** in M3: replaying gives the same expiry times, so
   the same keys are expired. Since M5 they are, for followers' sake.
 - **Expired keys aren't dropped while loading.** The snapshot may say "expires
@@ -461,7 +496,7 @@ but wasn't freed yet, or is replayed after a restart, can reappear.
   really existed.
 - **Snapshot files:** flipping a bit in any byte, or cutting the file anywhere,
   is refused.
-- **Crash harness:** the server snapshots after every 2 KB of log, so kills
+- **Crash test:** the server snapshots after every 2 KB of log, so kills
   land around snapshots, and expiries are checked too. It counts how many kills
   landed while a snapshot was being written. A copy of the code broken on
   purpose (deleting the log before the new snapshot is safe) failed.
@@ -500,9 +535,9 @@ The numbers are in RESULTS.md. In short, with `--fsync never`:
 
 ### The bottleneck was a system call, not the lock
 
-Sharding alone didn't help pipelined writes at all, and the single writer beat
-it about 2 to 1. With `never`, each SET called `write()` while holding the log
-lock, and all shards share that lock. Sharding split the wrong thing.
+Sharding alone didn't help pipelined writes at all, and the single writer beat it
+about 2 to 1. With `never`, each SET called `write()` while holding the log lock, and
+all shards share that lock. Sharding had split a lock that wasn't the problem.
 
 The rule is only that a write reaches the OS before its reply is sent. So a SET
 now copies its record into a buffer, and the connection writes the buffer out
@@ -517,8 +552,8 @@ ordered sequence. It is held for a checksum and a copy.
 ### Locking rules
 
 - **Order:** shards by index, then the log. A multi-key `DEL` locks all its
-  shards first, so other clients see the keys vanish together, and two such
-  DELs can't deadlock.
+  shards first, so other clients see the keys vanish together. Because the order is
+  fixed, two such DELs can't end up each waiting for the other (a deadlock).
 - **The shard stays locked while the record is logged**, so changes to one key
   are in the log in the order they were applied.
 - **`EXISTS` with several keys and `DBSIZE`** look at one shard after another,
@@ -530,8 +565,8 @@ M3 paused all writers while copying the whole map. Now each shard is copied
 under its own lock, after the new log segment has been started at S+1. Writers
 keep going, so the copy can hold writes newer than S.
 
-- **Why that's safe:** recovery replays everything after S. Each record sets an
-  absolute result (this value, this expiry time, deleted), so replaying one
+- **Why that's safe:** recovery replays everything after S. Each record says what
+  the result is (this value, this expiry time, deleted), so replaying one
   that the snapshot already contains ends in the same state.
 - **What it requires:** the log must hold those newer writes before the
   snapshot appears on disk. Otherwise a crash could keep one key's newer value
@@ -547,8 +582,9 @@ keep going, so the copy can hold writes newer than S.
   copied the shards before starting the new log segment, one didn't wait for
   the log. The first slipped past the original test, because a later snapshot
   hid the loss. That is why the first test above stops after one snapshot.
-- **Crash harness:** 1,000 more kills, none lost. It can't catch the second bug,
-  because its clients never have two writes in flight; a unit test does.
+- **Crash test:** 1,000 more kills, none lost. It can't catch the second bug,
+  because its clients always wait for one write before sending the next; a unit
+  test does.
 
 ## M5: replication
 
@@ -560,8 +596,8 @@ promotes a follower, following [FAILOVER.md](FAILOVER.md).
 
 1. It connects to the leader's normal port and sends `REPLSYNC <last_seq>
    <history>`.
-2. If its data is a prefix of the leader's and the leader still has the log
-   after `last_seq`, the leader sends records from there. Otherwise it sends a
+2. If it has the leader's first writes up to `last_seq`, and the leader still has the
+   log after `last_seq`, the leader sends records from there. Otherwise it sends a
    snapshot first, then the records after it.
 3. From then on the leader sends each new record once it is durable, and the
    follower reports how far its own disk has got.
@@ -640,8 +676,8 @@ promote. `INFO` shows `copying:yes` meanwhile.
   while the leader is unreachable. `INFO` shows it (`leader_link`,
   `lag_writes`).
 - **Two leaders are possible** if someone promotes a follower while the old
-  leader is still running. Nothing in rkv prevents it; that needs consensus
-  (Raft), which is out of scope.
+  leader is still running. Nothing in rkv prevents it; that needs consensus, a way
+  for servers to agree by voting (Raft is one), which rkv doesn't attempt.
 
 ### Two bugs found on the way
 
@@ -659,9 +695,9 @@ promote. `INFO` shows `copying:yes` meanwhile.
 
 ### Testing
 
-- **Engine tests** for each way to sync: continuing across segments and
-  restarts, a full copy, diverged histories, an empty leader, a half-made copy,
-  and expiry.
+- **Engine tests** for each way to sync: continuing across segments and restarts, a
+  full copy, servers whose writes differ, an empty leader, a half-made copy, and
+  expiry.
 - **Real processes:** a follower that was down while keys were written catches
   up to 10,000 identical keys, once from the log and once by full copy.
 - **Random failovers:** a leader and follower under load, with kills by
