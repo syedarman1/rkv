@@ -26,6 +26,10 @@ use crate::resp::{Frame, Parser};
 /// commands in one `read` call.
 const READ_BUF: usize = 16 * 1024;
 
+/// Send replies once this many bytes are waiting, and send values of this size
+/// straight from the store.
+const SEND_AT: usize = 256 * 1024;
+
 /// How long to wait after a failed `accept`.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
@@ -75,9 +79,10 @@ pub async fn serve(
 /// Serve one client until it disconnects.
 ///
 /// Loop: run every complete request already in the read buffer, wait once
-/// for all of that batch's writes to be durable, send all the replies with
-/// one `write_all`, then read more. A client pipelining 16 SETs gets one
-/// durability wait and one write syscall, not 16 of each.
+/// for all of that batch's writes to be durable, send all the replies (with
+/// one `write_all`, unless they are large), then read more. A client
+/// pipelining 16 SETs gets one durability wait and one write syscall, not 16
+/// of each.
 async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> anyhow::Result<()> {
     let mut inbuf = BytesMut::with_capacity(READ_BUF);
     let mut outbuf = BytesMut::with_capacity(READ_BUF);
@@ -109,14 +114,12 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
             return replication::serve_follower(socket, engine, status, seq, history).await;
         }
         let mut last_seq = None;
+        let mut unsent = Vec::new();
         if !batch.is_empty() {
             let Some((replies, seq)) = executor.run(batch).await else {
                 return Ok(()); // the single-writer thread died: hang up
             };
-            for reply in &replies {
-                reply.encode(&mut outbuf);
-            }
-            last_seq = seq;
+            (unsent, last_seq) = (replies, seq);
         }
 
         // Never acknowledge a write before it is durable. If durability
@@ -129,6 +132,7 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
             return Ok(());
         }
 
+        send(&mut socket, &mut outbuf, unsent).await?;
         if let Some(e) = protocol_error {
             // Like Redis: report the protocol error, then hang up. We cannot
             // resynchronise with a client whose byte stream we no longer
@@ -136,10 +140,6 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
             Frame::error(format!("ERR Protocol error: {e}")).encode(&mut outbuf);
             socket.write_all(&outbuf).await?;
             return Ok(());
-        }
-        if !outbuf.is_empty() {
-            socket.write_all(&outbuf).await?;
-            outbuf.clear();
         }
         // Make room, then read. `reserve` reuses the existing allocation
         // when it can and allocates a fresh one when parsed frames still
@@ -149,4 +149,36 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
             return Ok(()); // EOF: the client closed the connection.
         }
     }
+}
+
+/// Send `replies`, never holding more than about `SEND_AT` bytes of them in
+/// `outbuf`. A short request can ask for a large value many times over. If we
+/// put all the replies together first, one client that doesn't read them could
+/// use up our memory. Until it is sent, a value is shared with the store.
+async fn send(
+    socket: &mut TcpStream,
+    outbuf: &mut BytesMut,
+    replies: Vec<Frame>,
+) -> std::io::Result<()> {
+    for reply in replies {
+        match reply {
+            Frame::Bulk(value) if value.len() >= SEND_AT => {
+                resp::put_header(outbuf, b'$', value.len() as i64);
+                socket.write_all(outbuf).await?;
+                outbuf.clear();
+                socket.write_all(&value).await?;
+                outbuf.extend_from_slice(b"\r\n");
+            }
+            reply => reply.encode(outbuf),
+        }
+        if outbuf.len() >= SEND_AT {
+            socket.write_all(outbuf).await?;
+            outbuf.clear();
+        }
+    }
+    if !outbuf.is_empty() {
+        socket.write_all(outbuf).await?;
+        outbuf.clear();
+    }
+    Ok(())
 }
