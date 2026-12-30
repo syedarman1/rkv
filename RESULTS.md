@@ -4,6 +4,17 @@ Every number here is measured, reproducible, and listed with the exact command
 and machine that produced it. Nothing is estimated or rounded up. Raw output
 for every run is in [`bench/results/`](bench/results/).
 
+## Words used here
+
+- **p50, p99:** half of the requests took longer than p50 (the median), and 1 in 100
+  took longer than p99. p99.9 is 1 in 1,000.
+- **ops/s:** commands per second.
+- **Pipeline 16:** a client sends 16 commands at once, then waits for all the
+  replies. Pipeline 1 is one command at a time.
+- **fsync:** waiting until data is on the disk, not just handed to the OS.
+- **Page cache:** the OS's in-memory copy of files.
+- **WAL:** the write-ahead log, the file every change goes to first.
+
 ## Machines
 
 | Label          | Hardware                                     | OS                          | Redis used for comparison          |
@@ -47,9 +58,9 @@ docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target rust:1-bo
 ```
 
 Each run is `redis-benchmark -h 127.0.0.1 -p PORT -t set,get -n 1000000 -c 50 -r 100000 -P {1,16} --csv`:
-1M requests, 50 connections, random keys from a 100k keyspace, 3-byte values.
-Redis runs with persistence off (`--save "" --appendonly no`), since rkv has
-no persistence yet. Medians of 3 runs:
+1M requests, 50 connections, random keys out of 100k different ones, 3-byte values.
+Redis saves nothing to disk (`--save "" --appendonly no`), since rkv didn't either
+at this point. Medians of 3 runs:
 
 ### mac
 
@@ -74,22 +85,22 @@ no persistence yet. Medians of 3 runs:
 - **Pipelined reads: rkv is faster than Redis** (+24% to +33%). tokio spreads
   the 50 connections over 11 cores, and GETs share the `RwLock` in read mode.
   Redis runs commands on one thread.
-- **Pipelined writes: the single lock is the bottleneck.** Every SET takes the
-  one exclusive write lock, so 50 connections on 11 threads queue for it. On
-  Linux, throughput is 38% below Redis. p99 is 1.8× Redis's on the Mac
-  and 2.7× on Linux. This is the problem M4 exists to fix (sharded locks vs. a single
-  writer task).
+- **Pipelined writes: the single lock is the bottleneck.** Every SET takes the one
+  write lock, which only one connection can hold, so 50 connections on 11 threads
+  queue for it. On Linux, throughput is 38% below Redis. p99 is 1.8× Redis's on the
+  Mac and 2.7× on Linux. This is the problem M4 exists to fix (sharded locks vs. a
+  single writer task).
 - **No pipelining: rkv is 9–11% behind Redis.** Each request here is one
-  round trip, so per-request overhead dominates. This hasn't been profiled yet,
-  so the cause is unknown. Candidates: tokio waking tasks across threads, and
-  lock traffic. Profiling is part of M4.
+  round trip, so the fixed cost of each request matters most. When this was
+  measured the cause was unknown: perhaps tokio waking tasks on other threads, or
+  the lock. M4 looked into it ("Why unpipelined traffic trails Redis", below).
 
 ### Caveats
 
 - `redis-benchmark` is a single-threaded client on the same machine as the
   server, so the client and server compete for CPU. At pipeline 1 the client
   may be part of the limit; it is the same client for both servers.
-  `rkv-bench` (M4) will measure 1/8/32/128 clients with HDR histograms.
+  M4 measures 1/8/32/128 clients with rkv's own load generator.
 - The Docker VM has 3.8 GiB of RAM; the dataset here is a few MB.
 
 ## M2: durability (2026-12-11)
@@ -100,10 +111,11 @@ no persistence yet. Medians of 3 runs:
 CRASH_RUNS=200 CRASH_FSYNC=always cargo test --release -p rkv-server --test crash -- --nocapture
 ```
 
-Each run: 4 clients write SETs and DELs over overlapping keys; the server is
-SIGKILLed after a random 50–400 ms, restarted, and every key is checked
-against the exact state after each client's last acknowledged op (or one more,
-if a reply was in flight). Raw output: [`bench/results/crash-tests.txt`](bench/results/crash-tests.txt).
+Each run: 4 clients write SETs and DELs over overlapping keys; the server is killed
+with `kill -9` after a random 50–400 ms, restarted, and every key is checked against
+the exact state after each client's last acknowledged op (or one more, if its reply
+hadn't arrived yet). Raw output:
+[`bench/results/crash-tests.txt`](bench/results/crash-tests.txt).
 
 | Machine | fsync | Runs | Acknowledged writes | Lost |
 |---|---|---:|---:|---:|
@@ -113,11 +125,11 @@ if a reply was in flight). Raw output: [`bench/results/crash-tests.txt`](bench/r
 | linux-docker | always | 200 | 458,193 | **0** |
 
 **What this does and doesn't prove.** `never` passes too, as it should:
-`kill -9` kills the process, not the kernel, so anything already handed to
-`write()` is in the page cache and still reaches disk. This harness proves the
-WAL format, the write ordering and recovery are correct. It does **not** test
-power loss, which is the case fsync exists for; that needs a VM that can be
-hard-reset or a fault-injecting filesystem (stretch goal). The harness was
+`kill -9` kills the process, not the OS, so anything already handed to
+`write()` is in the page cache and still reaches disk. This test checks that the
+WAL format, the order of writes and recovery are correct. It does **not** test
+power loss, which is the case fsync exists for; that needs a virtual machine that
+can be cut off, or a filesystem that fails on purpose (not done). The test was
 also checked against a deliberately broken WAL that drops SET records, and it
 failed on the first run.
 
@@ -156,14 +168,15 @@ Each policy gets a fresh data dir; `redis-benchmark -t set -c {1,50} -P 1
 **Reading it:**
 - On real hardware, a durable write costs one SSD flush: 3.0 ms p50 for a
   bare `write` + `F_FULLFSYNC` on this Mac (the probe below). With one client,
-  `always` measures 2.96 ms p50: at that floor, within run-to-run noise.
-- **Group commit** makes concurrency nearly free: 50 clients get 30× the
-  throughput of 1 at only 1.4× the median latency, because one fsync covers
+  `always` measures 2.96 ms p50: as low as it can go, give or take the usual
+  difference between runs.
+- **Sharing fsyncs** ("group commit") makes more clients nearly free: 50 get 30×
+  the writes per second of 1, at only 1.4× the median time, because one fsync covers
   every write that arrived while the previous one ran.
-- **`batch` lost to `always` on every measurement here.** With clients that
-  wait for each reply, adding 5 ms before each fsync only adds latency;
-  group commit already batches. `batch` would only help if fsyncs were much
-  more expensive or IOPS-limited. It's kept for the comparison; the default
+- **`batch` lost to `always` on every measurement here.** With clients that wait for
+  each reply, 5 ms before each fsync only makes them wait longer; group commit
+  already batches. `batch` would only help if fsyncs were much more expensive, or
+  the disk could do too few operations per second. It's kept for the comparison; the default
   is `always`.
 - `never` has 129× (1 client) and 11.6× (50 clients) the throughput of
   `always` on the Mac. That is the price of surviving power loss.
@@ -173,7 +186,7 @@ Each policy gets a fresh data dir; `redis-benchmark -t set -c {1,50} -P 1
 The first version wrote each WAL record to the file while holding the engine
 lock, with only the fsync on a background thread. At 50 clients it measured
 2,370 ops/s, p99 43.9 ms (`bench/results/fsync-mac-before-logthread.csv`).
-A probe showed why:
+A small test program showed why:
 
 ```sh
 cargo run --release -p rkv-bench --bin write-during-fsync
@@ -184,10 +197,10 @@ cargo run --release -p rkv-bench --bin write-during-fsync
 | mac (3 runs; last column 1 run) | 9–40 µs / 86–135 µs | 232–964 µs / 2.8 ms | 3.0 ms / 3.9 ms |
 | linux-docker | 11.2 µs / 44.0 µs | 2.5 µs / 13.0 µs | (not measured) |
 
-On macOS, an append stalls behind a concurrent fsync of the same file. The
+On macOS, a write to a file stalls while another thread fsyncs that file. The
 writer was holding the engine lock at the time, so every other connection
 queued behind the disk. Moving all WAL file I/O for `always`/`batch` to a
-dedicated log thread (writers only memcpy into a buffer under the lock) fixed
+dedicated log thread (writers only copy into a buffer under the lock) fixed
 it. Back to back in one session (`bench/results/fsync-mac-ab-logthread.txt`,
 `-c 50 -n 30000`, two rounds):
 
@@ -196,12 +209,11 @@ it. Back to back in one session (`bench/results/fsync-mac-ab-logthread.txt`,
 | write under the lock (round 1 / 2) | 3,819 / 2,501 | 11.6 / 19.0 | 35.8 / 41.9 |
 | log thread (round 1 / 2)           | 10,087 / 10,060 | 4.4 / 4.6 | 7.0 / 7.0 |
 
-Single-client numbers didn't change: with one client there is nothing to
-group, and the old design was checked to do exactly one fsync per write
-(by counting them). An earlier single-client run of the
-old design read 1.7 ms p50, and re-measuring in another session gave 2.96 ms.
-That was drift in the SSD's flush time between sessions, which is why the A/B
-above was run back to back.
+Single-client numbers didn't change: with one client there is nothing to group, and
+the old design was checked to do exactly one fsync per write (by counting them). An
+earlier single-client run of the old design read 1.7 ms p50, and re-measuring in
+another session gave 2.96 ms. The SSD's flush time had changed between sessions,
+which is why the two designs above were run back to back.
 
 ## M3: snapshots (2026-12-21)
 
@@ -232,8 +244,9 @@ case with default settings at this size, where a restart comes just before the
 next snapshot: 2.5x and 2.1x faster than the 5-write log.
 
 **What limits it.** The files were already in the OS page cache, so this is CPU
-time: checking CRCs, allocating, filling the map. After a reboot the disk read
-comes on top, and the smaller file should help there too (not measured).
+time: checking checksums (CRCs), allocating memory, filling the map. After a reboot
+the disk read comes on top, and the smaller file should help there too (not
+measured).
 
 ### What a snapshot costs writers
 
@@ -246,9 +259,10 @@ One thread sends about 20,000 SETs a second while snapshots run.
 | Whole snapshot, `never` | 73–103 ms | 104–323 ms |
 | Whole snapshot, `always` | 224–351 ms | 96–145 ms |
 
-- **The pause** is the time to copy 1M key and value handles under the lock. It
-  grows with the number of keys. The first one after a restart is slower,
-  probably because `Bytes` allocates its shared counter on the first copy.
+- **The pause** is the time to copy 1M key and value handles (pointers to the data,
+  not the data itself) under the lock. It grows with the number of keys. The first
+  one after a restart is slower, probably because `Bytes` allocates its shared
+  counter on the first copy.
 - **`never` also feels the disk.** It writes to the log file directly, so it can
   stall while the snapshot is being written: p99.9 on the Mac went from 31 µs to
   2.0–3.1 ms. `always` stayed under 6 µs, because a SET there only copies into
@@ -264,7 +278,7 @@ averages were still high during the runs kept.
 
 ### Crash test with snapshots
 
-Same harness as M2, now with a snapshot after every 2 KB of log and with
+Same test as M2, now with a snapshot after every 2 KB of log and with
 expiries checked. Tests ran side by side, so write counts can't be compared
 with M2.
 
@@ -292,6 +306,9 @@ medians of 3 one-second runs, in thousands of commands per second. p50 and p99
 for every row are in `bench/results/concurrency-*.csv`.
 
 ### One lock vs 64 shards vs a single writer thread
+
+A shard is one of 64 separate maps the keys are split over, each with its own lock.
+With the single writer, one thread runs every command, as in Redis.
 
 `--fsync never`:
 
@@ -365,7 +382,7 @@ apart, not interleaved.
 ### Against Redis, again
 
 Same script as M1, but now rkv also writes its log (`--fsync never`), which the
-M1 version didn't have. Redis runs with persistence off.
+M1 version didn't have. Redis saves nothing to disk.
 
 | Machine | Pipeline | Test | Redis ops/s | rkv ops/s | rkv vs Redis | in M1 |
 |---|---|---|---:|---:|---:|---:|
@@ -383,8 +400,9 @@ it still trails, and its p99 there is worse too (2.1 ms against 0.6 ms).
 
 **Why unpipelined traffic trails Redis.** M1 left this open. A profile
 (`bench/results/profile-unpipelined-mac.txt`) shows the server's active time is
-mostly spent in the kernel, sending and receiving on sockets. rkv's own code and
-its locks are a small part, so changing the lock design can't close this gap.
+mostly spent in the OS, sending and receiving over the network connections. rkv's
+own code and its locks are a small part, so changing the lock design can't close
+this gap.
 
 ### Snapshot pauses, with shards
 
@@ -415,7 +433,7 @@ Same measurement as in M3, medians:
 
 ### Crash test
 
-Same harness as M3, 200 runs each: mac `always`, `batch` and `never`,
+Same test as M3, 200 runs each: mac `always`, `batch` and `never`,
 linux-docker `always` and `never`. **0 acknowledged writes lost in 1,000 runs**,
 153 of them killed in the middle of a snapshot.
 
@@ -509,6 +527,6 @@ in about half of them.
   follower still needs and forces full copies (264 there). With the default of 64 MB
   that should be rare, but I haven't measured it. The machine was also overloaded.
 
-The crash harness (one server, no failover) also ran again, 200 times per policy
-on the changed engine: **0 acknowledged writes lost in 1,000 runs**, 141 of them killed
-in the middle of a snapshot.
+The crash test (one server, no failover) also ran again, 200 times per policy on the
+changed engine: **0 acknowledged writes lost in 1,000 runs**, 141 of them killed in
+the middle of a snapshot.
