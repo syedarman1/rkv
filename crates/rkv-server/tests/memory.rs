@@ -107,3 +107,38 @@ fn unread_replies_do_not_pile_up() {
         assert!(got == want);
     }
 }
+
+/// Connections used to keep the largest buffer they ever needed.
+///
+/// Looks at how much 30 more idle clients add, because the server and the
+/// system's allocator keep some memory whatever the number of clients.
+///
+/// Only on Linux: macOS keeps all freed memory cached in the process, so there
+/// this can't tell a buffer in use from one given back.
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_connections_give_large_buffers_back() {
+    const VALUE: usize = 16; // MiB
+    let server = Server::start("idle");
+    let value = vec![b'x'; VALUE * MIB];
+    let add_idle = |clients: usize| -> Vec<TcpStream> {
+        let add = |_| {
+            let mut conn = server.connect();
+            set(&mut conn, &value);
+            conn
+        };
+        (0..clients).map(add).collect()
+    };
+    let _first = add_idle(10);
+    thread::sleep(Duration::from_millis(300));
+    let before = server.memory();
+    let _more = add_idle(30);
+    thread::sleep(Duration::from_millis(300));
+    let after = server.memory();
+    println!("10 idle clients: {before} MiB, 40 idle clients: {after} MiB");
+    // Keeping every buffer would take at least twice this.
+    assert!(
+        after < before + 30 * VALUE / 2,
+        "memory grew from {before} to {after} MiB"
+    );
+}
