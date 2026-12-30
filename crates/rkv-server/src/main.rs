@@ -47,6 +47,11 @@ struct Args {
     #[arg(long, value_name = "HOST:PORT")]
     follower_of: Option<String>,
 
+    /// Refuse connections beyond this many. Lowered automatically if the OS
+    /// doesn't let us open enough files (see `ulimit -n`).
+    #[arg(long, default_value_t = 10_000)]
+    max_connections: usize,
+
     /// Run every command on one thread. Only for comparing designs in
     /// benchmarks.
     #[arg(long, hide = true)]
@@ -102,6 +107,15 @@ async fn main() -> anyhow::Result<()> {
     );
     let engine = Arc::new(engine);
 
+    let max_connections = rkv_server::connection_limit(args.max_connections)?;
+    if max_connections < args.max_connections {
+        tracing::warn!(
+            max_connections,
+            "taking fewer connections: the open file limit is too low for {}",
+            args.max_connections
+        );
+    }
+
     let listener = TcpListener::bind(&args.addr)
         .await
         .with_context(|| format!("binding {}", args.addr))?;
@@ -125,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
         ));
     }
     tokio::select! {
-        res = rkv_server::serve(listener, executor, status) => res.context("server failed")?,
+        res = rkv_server::serve(listener, executor, status, max_connections) => res.context("server failed")?,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
         _ = terminate.recv() => tracing::info!("shutting down"),
     }
