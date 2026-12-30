@@ -185,14 +185,22 @@ overflow the call stack and crash the server.
 
 **Limits**, so a client can't make us use unlimited memory: lines ≤ 64 KiB (checked
 before the newline arrives), bulk strings ≤ 512 MiB (both Redis's defaults), depth ≤
-32, and an announced array length never reserves memory for more than 1024 slots in
-advance. `*2147483647\r\n` costs nothing until elements actually arrive. On a protocol
+32, arrays ≤ 1,048,576 elements, and an announced array length never reserves memory
+for more than 1024 slots in advance. A whole request may take 512 MiB plus 1 MiB,
+counted as it arrives, so many small elements can't add up either. On a protocol
 error the server sends `-ERR Protocol error: ...` and closes the connection, like
 Redis does; after malformed bytes we can't tell where the next command starts.
 
 **Inline commands** (`PING\r\n`) are supported at the top level, because
 `redis-benchmark`'s PING_INLINE test and `nc` use them. Quoting inside inline
-commands isn't supported; real clients always send RESP arrays.
+commands isn't supported; real clients always send RESP arrays. A line that starts
+with `POST` or `Host:` closes the connection: it comes from a web browser, and the text
+after it could be commands from a web page.
+
+**Connections.** The server takes 10,000 at once (`--max-connections`), or fewer if the
+OS doesn't let it open enough files. It keeps some files back for itself. When clients
+could use them all, the log couldn't move to its next file, and writes stayed off until
+a restart.
 
 ### Decision: don't copy while parsing, but copy on SET
 
@@ -223,6 +231,9 @@ RESULTS.md). That's the input to M4.
 - **Reply batching.** The connection loop runs every complete request in the
   buffer, encodes all the replies into `outbuf`, then makes one `write_all`.
   16 pipelined commands cost one write system call, not 16.
+  Large replies go out in pieces of about 256 KiB, and values of 256 KiB or more
+  straight from the store, so a client that doesn't read its replies can't make them
+  pile up in memory.
 - **`TCP_NODELAY`.** Otherwise the OS can hold a small reply back to send it
   together with later ones (Nagle's algorithm), and the client waits longer.
 - **Redis-compatible errors.** `ERR wrong number of arguments for 'get'
@@ -613,7 +624,8 @@ missed. If the connection drops or goes silent for 5 seconds, it reconnects.
 The leader could keep a queue of recent records for each follower. Reading the
 log files back costs some I/O (normally from the OS's page cache), but a slow or
 stuck follower uses no memory on the leader, and "just connected" and "been here
-all along" are the same code.
+all along" are the same code. It can keep a deleted snapshot and log file on the
+leader's disk, though, so a leader takes at most 16 followers.
 
 If a snapshot deletes log that a slow follower still needs, it reconnects and
 gets a full copy.

@@ -11,7 +11,8 @@ rkv-server --addr 0.0.0.0:6380 --data-dir data                            # db1
 rkv-server --addr 0.0.0.0:6380 --data-dir data --follower-of db1:6380     # db2, db3
 ```
 
-There is no password or encryption, so only do this on a private network.
+There is no password or encryption, so only do this on a private network. Each server
+logs a warning about that when it starts, because `0.0.0.0` lets other machines connect.
 
 ## When the leader fails
 

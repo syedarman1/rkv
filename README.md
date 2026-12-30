@@ -106,7 +106,9 @@ comes from.
 - **A failover can lose the newest acknowledged writes,** those the client got an OK
   for, because the leader doesn't wait for followers. 403 of the 1,000 test
   failovers lost at least one; the worst lost 8,085.
-- **No passwords or encryption.** Keep it on a private network.
+- **No passwords or encryption.** Keep it on a private network. Anyone who can
+  connect can read, change and copy all the data. The server logs a warning if other
+  machines may be able to connect.
 - **All data must fit in memory,** as in Redis.
 
 ## Run it without Docker
