@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Follower lag, catch-up time, and what followers cost the leader.
+# How far followers are behind, how long catching up takes, and how much they
+# slow the leader down.
 #
 # Usage: scripts/bench_replication.sh <label> [runs]
 # Writes bench/results/replication-<label>-{lag,catch-up,cost}.csv and .env.

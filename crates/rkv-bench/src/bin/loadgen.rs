@@ -6,8 +6,9 @@
 //!
 //!   loadgen --addr 127.0.0.1:6380 --clients 1,8,32,128 --pipeline 16 --reads 80
 //!
-//! Prints one CSV line per client count: clients, ops/s, and the p50 and p99
-//! time for one batch in microseconds.
+//! Prints one CSV line per client count: clients, commands per second, and the
+//! p50 and p99 time for one batch in microseconds. (Half of the batches took
+//! longer than p50, the median; 1 in 100 took longer than p99.)
 
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ struct Args {
     addr: String,
     #[arg(long, value_delimiter = ',', default_value = "1,8,32,128")]
     clients: Vec<usize>,
-    /// Commands per batch.
+    /// Commands per batch, sent together before waiting for the replies.
     #[arg(long, default_value_t = 1)]
     pipeline: usize,
     /// Percentage of GETs; the rest are SETs.
@@ -122,7 +123,7 @@ async fn client(args: Args, warm_until: Instant, end: Instant) -> anyhow::Result
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Fill every key first, so GETs hit.
+    // Fill every key first, so every GET finds a value.
     let mut c = Client::connect(&args.addr).await.context("connecting")?;
     let value = vec![b'x'; args.value_bytes];
     for i in 0..args.keys {

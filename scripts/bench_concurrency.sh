@@ -2,8 +2,9 @@
 # Compare one lock, many locks and a single writer thread under load.
 #
 # Usage: scripts/bench_concurrency.sh <label> [runs]
-# Tunables (env): CASES (fsync:pipeline:read%), DESIGNS, CLIENTS, SECONDS_PER_RUN,
-#                 SERVER (another rkv-server binary, to compare versions)
+# Settings (environment variables): CASES (fsync:pipeline:read%, where pipeline
+#   is the number of commands sent at once), DESIGNS, CLIENTS, SECONDS_PER_RUN,
+#   SERVER (another rkv-server binary, to compare versions)
 # Writes bench/results/concurrency-<label>.csv and .env, and prints medians.
 set -euo pipefail
 cd "$(dirname "$0")/.."

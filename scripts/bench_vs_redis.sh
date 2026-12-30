@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Benchmark rkv against Redis with redis-benchmark, on the same machine,
 # using the same client settings. Runs are interleaved (redis, rkv, redis,
-# rkv, ...) so drift in machine load hits both servers equally.
+# rkv, ...) so that if the machine gets busier, both servers feel it equally.
 #
 # Usage: scripts/bench_vs_redis.sh <label> [runs]
 #   e.g. scripts/bench_vs_redis.sh mac 3
-# Tunables (env): N, CLIENTS, KEYSPACE, PIPELINES
+# Settings (environment variables): N (requests), CLIENTS, KEYSPACE (number of
+#   different keys), PIPELINES (commands sent at once before waiting for replies)
 #
 # Writes bench/results/<label>.csv (every run) and <label>.env (machine info),
 # then prints medians across runs.
@@ -33,12 +34,12 @@ for port in $RKV_PORT $REDIS_PORT; do
   fi
 done
 
-# rkv with --fsync never (WAL written, never fsynced) so the comparison with
-# persistence-off Redis stays like for like. Override with RKV_FSYNC.
+# rkv with --fsync never: it writes its log, but doesn't wait for the disk, as
+# Redis doesn't here either. Override with RKV_FSYNC.
 RKV_DATA=$(mktemp -d "${TMPDIR:-/tmp}/rkv-cmp-XXXXXX")
 "$BIN" --addr 127.0.0.1:$RKV_PORT --fsync "${RKV_FSYNC:-never}" --data-dir "$RKV_DATA" >/dev/null 2>&1 &
 RKV_PID=$!
-# Redis with persistence off: rkv has none yet in M1, so this is like for like.
+# Redis saves nothing to disk here, so rkv does a little more: it writes a log.
 redis-server --port $REDIS_PORT --save "" --appendonly no --logfile "" >/dev/null 2>&1 &
 REDIS_PID=$!
 trap 'kill $RKV_PID $REDIS_PID 2>/dev/null || true; rm -rf "$RKV_DATA"' EXIT

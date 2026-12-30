@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Benchmark SET latency and throughput under each fsync policy.
+# Benchmark SET under each fsync policy: how long one takes, and how many per
+# second.
 #
 # Usage: scripts/bench_fsync.sh <label> [runs]
 #   e.g. scripts/bench_fsync.sh mac 3
-# Tunables (env): N1 (requests with 1 client), N50 (requests with 50 clients),
-#                 INTERVAL_MS (batch interval), KEYSPACE
+# Settings (environment variables): N1 (requests with 1 client), N50 (requests
+#   with 50 clients), INTERVAL_MS (how long `batch` waits), KEYSPACE (number of
+#   different keys)
 #
 # For each policy, starts rkv on a fresh data dir, then runs
 #   redis-benchmark -t set -c {1,50} -P 1 ...

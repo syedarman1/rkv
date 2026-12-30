@@ -1,4 +1,5 @@
-//! Turning frames into commands, and running them against the store.
+//! Turning requests into commands, and running them against the engine. A
+//! request arrives as a frame, one value of the Redis protocol (`resp.rs`).
 
 use bytes::Bytes;
 use rkv_core::{Engine, EngineError, now_ms};
@@ -27,9 +28,10 @@ pub enum Command {
 }
 
 impl Command {
-    /// Parse a request. Every request is an array of bulk strings: the
-    /// command name, then its arguments. On failure, returns the error reply
-    /// to send, worded like Redis's so client libraries recognise it.
+    /// Parse a request. Every request is an array of bulk strings (the
+    /// protocol's strings that can hold any bytes): the command name, then its
+    /// arguments. On failure, returns the error reply to send, worded like
+    /// Redis's so client libraries recognise it.
     pub fn from_frame(frame: Frame) -> Result<Command, Frame> {
         let Frame::Array(items) = frame else {
             return Err(Frame::error(
@@ -54,7 +56,7 @@ impl Command {
         let args: Vec<Bytes> = args.collect();
 
         let is = |s: &str| name.eq_ignore_ascii_case(s.as_bytes());
-        let arity_err = || {
+        let wrong_arg_count = || {
             Frame::error(format!(
                 "ERR wrong number of arguments for '{}' command",
                 String::from_utf8_lossy(&name).to_lowercase()
@@ -67,12 +69,12 @@ impl Command {
             match args.as_slice() {
                 [] => Command::Ping(None),
                 [msg] => Command::Ping(Some(msg.clone())),
-                _ => return Err(arity_err()),
+                _ => return Err(wrong_arg_count()),
             }
         } else if is("GET") {
             match args.as_slice() {
                 [key] => Command::Get(key.clone()),
-                _ => return Err(arity_err()),
+                _ => return Err(wrong_arg_count()),
             }
         } else if is("SET") {
             match args.as_slice() {
@@ -86,7 +88,7 @@ impl Command {
                 }
                 // PX, NX, XX and the rest are not supported.
                 [_, _, ..] => return Err(Frame::error("ERR syntax error")),
-                _ => return Err(arity_err()),
+                _ => return Err(wrong_arg_count()),
             }
         } else if is("EXPIRE") {
             match args.as_slice() {
@@ -103,26 +105,26 @@ impl Command {
                 }
                 // Redis's NX/XX/GT/LT flags are not supported.
                 [_, _, ..] => return Err(Frame::error("ERR syntax error")),
-                _ => return Err(arity_err()),
+                _ => return Err(wrong_arg_count()),
             }
         } else if is("TTL") {
             match args.as_slice() {
                 [key] => Command::Ttl(key.clone()),
-                _ => return Err(arity_err()),
+                _ => return Err(wrong_arg_count()),
             }
         } else if is("DEL") {
             if args.is_empty() {
-                return Err(arity_err());
+                return Err(wrong_arg_count());
             }
             Command::Del(args)
         } else if is("EXISTS") {
             if args.is_empty() {
-                return Err(arity_err());
+                return Err(wrong_arg_count());
             }
             Command::Exists(args)
         } else if is("DBSIZE") {
             if !args.is_empty() {
-                return Err(arity_err());
+                return Err(wrong_arg_count());
             }
             Command::DbSize
         } else if is("INFO") {
@@ -130,11 +132,12 @@ impl Command {
             Command::Info
         } else if is("REPLSYNC") {
             let [seq, history] = args.as_slice() else {
-                return Err(arity_err());
+                return Err(wrong_arg_count());
             };
             let history = String::from_utf8_lossy(history).into_owned();
             Command::ReplSync {
-                last_seq: u64::try_from(int(seq)?).map_err(|_| Frame::error("ERR bad sequence"))?,
+                last_seq: u64::try_from(int(seq)?)
+                    .map_err(|_| Frame::error("ERR the write number can't be negative"))?,
                 history: (history != "-").then_some(history),
             }
         } else {
@@ -145,8 +148,8 @@ impl Command {
 
     /// Run the command against the engine and build its reply.
     ///
-    /// Returns the reply and, for a write that changed something, its WAL
-    /// sequence number. The caller must not send the reply until
+    /// Returns the reply and, for a write that changed something, its
+    /// sequence number in the log. The caller must not send the reply until
     /// `engine.wait_durable(seq)` has succeeded: an "+OK" is a promise that
     /// the write survives a crash.
     ///
@@ -209,7 +212,7 @@ impl Command {
                 None,
             ),
             Command::ReplSync { .. } => (
-                Frame::error("ERR REPLSYNC must be the only command in flight"),
+                Frame::error("ERR send REPLSYNC by itself, not together with other commands"),
                 None,
             ),
         }
@@ -217,7 +220,7 @@ impl Command {
 }
 
 /// Client libraries look for Redis's READONLY code to find out that they are
-/// talking to a follower.
+/// talking to a follower (Redis calls it a replica).
 fn engine_error(e: &EngineError) -> Frame {
     match e {
         EngineError::ReadOnly => {
@@ -355,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn arity_and_syntax_errors() {
+    fn argument_count_and_syntax_errors() {
         let db = TestDb::new("arity");
         assert_eq!(
             run(&db, &["GET"]),
