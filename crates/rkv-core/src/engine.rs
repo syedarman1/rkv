@@ -1,23 +1,25 @@
-//! The engine: the in-memory store plus the WAL, with durable writes.
+//! The engine: the in-memory store plus the write-ahead log (WAL), so that
+//! writes survive a crash. `wal.rs` explains the log and fsync.
 //!
 //! # Write path
 //!
-//! Keys are split over shards by hash, each a map behind its own lock. The
-//! log has a separate lock.
+//! Keys are split over shards: separate maps, each behind its own lock. A hash
+//! of the key decides which one it belongs to. The log has a separate lock.
 //!
 //! 1. Lock the key's shard for writing.
-//! 2. Lock the log, take the next sequence number, log the record (how
-//!    depends on the policy, below), unlock the log.
-//! 3. Only if that succeeded, apply the change to the shard's map.
+//! 2. Lock the log, take the next sequence number, add the record to the log's
+//!    buffer in memory, unlock the log. (Who writes the buffer to the file
+//!    depends on the policy, below.)
+//! 3. Apply the change to the shard's map.
 //! 4. Unlock the shard and return the sequence number.
 //! 5. The caller awaits [`Engine::wait_durable`] for that number before it
-//!    acknowledges the client.
+//!    acknowledges the write (tells the client it succeeded).
 //!
 //! The shard stays locked from 1 to 4, so changes to one key are logged in the
 //! order they are applied, and replaying the log rebuilds the maps exactly.
 //!
 //! Locks are always taken in the same order: shards by index, then the log.
-//! That rules out deadlock.
+//! That rules out deadlock: two threads each waiting for a lock the other has.
 //!
 //! # fsync policies and group commit
 //!
@@ -26,22 +28,23 @@
 //!   PostgreSQL and MySQL) while each still waits for durability.
 //! - `batch`: like `always`, but the log thread sleeps for the interval
 //!   before each write+fsync, to collect more records per fsync. Same
-//!   durability, fewer fsyncs, up to one interval of extra latency.
+//!   durability, fewer fsyncs, up to one interval of extra waiting.
 //! - `never`: acknowledge once the record is written to the OS. It survives a
-//!   process crash (`kill -9`) but not a power loss or kernel panic.
+//!   process crash (`kill -9`) but not a power loss or the OS crashing.
 //!
 //! ## Why a log thread does the file I/O for `always` and `batch`
 //!
 //! The first version wrote each record to the file under the engine lock and
 //! left only the fsync to a background thread. Benchmarks showed group commit
-//! barely working, and a probe found why: on macOS a `write()` to a file
-//! stalls while another thread fsyncs it (p50 from tens of µs to hundreds,
-//! p99 about 3 ms; `cargo run -p rkv-bench --bin write-during-fsync`). A
-//! writer stuck there held the engine lock, so every other connection, readers
-//! included, queued behind the disk.
+//! barely working, and a small test program found why: on macOS a `write()` to
+//! a file stalls while another thread fsyncs it (p50, the median, went from
+//! tens of µs to hundreds; p99, which 1 in 100 writes exceeds, was about 3 ms;
+//! `cargo run -p rkv-bench --bin write-during-fsync`). A writer stuck there
+//! held the engine lock, so every other connection, readers included, queued
+//! behind the disk.
 //!
 //! So for `always` and `batch`, a writer under the lock only appends the
-//! encoded record to an in-memory buffer (a memcpy). A dedicated log thread
+//! encoded record to an in-memory buffer. A dedicated log thread
 //! takes the whole buffer, writes it with one `write()`, fsyncs, and
 //! publishes "durable up to seq N". The lock is never held across disk I/O,
 //! and each fsync covers everything that piled up while the last one ran.
@@ -51,15 +54,16 @@
 //! (`write_to_os`). That is one `write` per batch of requests, shared by
 //! everyone waiting. The M3 version made one `write` per SET while holding
 //! the lock, and measuring showed that call, not the map, was what limited
-//! pipelined writes (RESULTS.md, M4).
+//! pipelined writes, where a client sends many commands without waiting for
+//! each reply (RESULTS.md, M4).
 //!
 //! # Snapshots
 //!
 //! Once the log has grown enough, a background thread writes a snapshot and
-//! deletes the log it replaces (`snapshot.rs` has the steps and the crash
-//! argument). Each shard is locked only while a handle to each of its entries
-//! is copied, never during file I/O. Values are immutable `Bytes`, so a handle
-//! keeps the old value alive even if the key is overwritten meanwhile.
+//! deletes the log it replaces (`snapshot.rs` has the steps, and why a crash at
+//! any point is safe). Each shard is locked only while a handle to each of its
+//! entries is copied, never during file I/O. Values are immutable `Bytes`, so a
+//! handle keeps the old value alive even if the key is overwritten meanwhile.
 //!
 //! # Expiry
 //!
@@ -82,10 +86,10 @@
 //! # Failure
 //!
 //! If a WAL write or fsync ever fails, the engine refuses all further writes.
-//! After a failed fsync the kernel may have dropped the dirty pages, so
-//! retrying could report success for data that is gone (PostgreSQL's
-//! "fsyncgate", 2018). The only safe recovery is a restart, which replays the
-//! log from disk.
+//! After a failed fsync the OS may have thrown away the data it couldn't write,
+//! so retrying could report success for data that is gone (PostgreSQL hit this
+//! in 2018, known as "fsyncgate"). The only safe recovery is a restart, which
+//! replays the log from disk.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
@@ -109,10 +113,11 @@ use crate::wal::{self, Op, Record, Wal, WalError};
 /// The single log file used before snapshots existed (M2).
 const OLD_WAL_FILE: &str = "rkv.wal";
 
-/// Expiry sampler settings; see the module docs.
+/// How often to look for expired keys, and how many random keys to check at a
+/// time; see the module docs.
 const EXPIRY_INTERVAL: Duration = Duration::from_millis(100);
 const EXPIRY_SAMPLE: usize = 20;
-/// Longest one round of the sampler may keep going.
+/// Longest one round of that may keep going.
 const EXPIRY_BUDGET: Duration = Duration::from_millis(25);
 
 /// The current time as Unix milliseconds.
@@ -161,7 +166,7 @@ impl From<FsyncPolicy> for Options {
 pub enum EngineError {
     #[error(transparent)]
     InvalidKey(#[from] crate::Error),
-    #[error("writes are disabled after a WAL failure; restart the server")]
+    #[error("writes are off because the log could not be written to disk; restart the server")]
     Failed,
     #[error("this server is a follower; write to its leader")]
     ReadOnly,
@@ -201,9 +206,9 @@ struct Durable {
     failed: bool,
 }
 
-/// One map and its lock. Aligned so that two shards never share a cache line
-/// (128 bytes on Apple chips): otherwise cores using different shards would
-/// still slow each other down.
+/// One map and its lock. Aligned so that two shards never share a cache line,
+/// the block of memory that cores pass between them (128 bytes on Apple chips):
+/// otherwise cores using different shards would still slow each other down.
 #[repr(align(128))]
 struct Shard(RwLock<MemStore>);
 
@@ -475,7 +480,7 @@ impl Engine {
 
     /// Wait until every write up to and including `seq` is as durable as the
     /// policy promises. Async, so a connection waiting here doesn't block a
-    /// runtime thread.
+    /// thread that other connections need.
     pub async fn wait_durable(&self, seq: u64) -> Result<(), EngineError> {
         if self.core.os_writer.is_some() {
             return self.write_to_os(seq);
@@ -698,8 +703,8 @@ impl Engine {
                 let _ = handle.join();
             }
         }
-        // Best effort: `never` promised no durability, but a clean shutdown
-        // shouldn't leave data only in the page cache.
+        // Errors are ignored: `never` made no promise about the disk, but a
+        // clean shutdown shouldn't leave data only in the OS's memory.
         let _ = core.sync_os_writer();
     }
 
@@ -871,7 +876,7 @@ impl Core {
         let result = write_batch(wal, &self.dir, batch, &rotations, false);
         batch.clear();
         if let Err(e) = result {
-            error!(error = %e, "WAL write failed; disabling writes");
+            error!(error = %e, "could not write the log; refusing all writes from now on");
             return self.fail();
         }
         self.written.store(upto, Ordering::Release);
@@ -986,7 +991,7 @@ impl Core {
             _ => Duration::ZERO,
         };
         // Two buffers, swapped each round: writers fill one while we write
-        // the other, and neither is reallocated in steady state.
+        // the other, and neither is reallocated once it is big enough.
         let mut batch = Vec::new();
         loop {
             let (upto, rotations);
@@ -1010,7 +1015,7 @@ impl Core {
             let result = write_batch(&mut wal, &self.dir, &batch, &rotations, true);
             batch.clear();
             if let Err(e) = result {
-                error!(error = %e, "WAL write or fsync failed; disabling writes");
+                error!(error = %e, "could not write or fsync the log; refusing all writes from now on");
                 return self.fail();
             }
             self.publish(upto, &rotations);
@@ -1099,7 +1104,7 @@ fn recover(dir: &Path, shards: usize) -> Result<Recovery, WalError> {
             })?;
         }
     }
-    // Expired keys are left for the sampler. They can't be dropped while
+    // Expired keys are left for the expiry thread. They can't be dropped while
     // loading, because a later log record may extend their life.
     Ok(Recovery {
         stats: RecoveryStats {
@@ -1599,7 +1604,7 @@ mod tests {
             }
 
             /// Cutting the log at ANY byte (a crash mid-write) recovers the
-            /// state after some prefix of the operations: never a state
+            /// state after the first N operations, for some N: never a state
             /// that didn't exist.
             #[test]
             fn any_cut_recovers_a_past_state(

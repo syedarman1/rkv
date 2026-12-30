@@ -1,11 +1,14 @@
 //! rkv-core: the storage engine.
 //!
 //! - `store`: the in-memory map behind the `Store` trait.
-//! - `wal`: the write-ahead log format and crash recovery.
-//! - `snapshot`: whole-database snapshots, and the data directory's files.
-//! - `replication`: reading the log back for followers, and history IDs.
-//! - `engine`: ties them together: durable acknowledgements, background
-//!   snapshots, key expiry.
+//! - `wal`: the write-ahead log, the file every change is written to first:
+//!   its format, and recovery after a crash.
+//! - `snapshot`: copies of the whole database on disk, and the data
+//!   directory's files.
+//! - `replication`: reading the log back for followers (servers that keep a
+//!   copy), and the IDs that tell whose data is whose.
+//! - `engine`: ties them together: waiting until a write is safe on disk,
+//!   background snapshots, key expiry.
 
 pub mod engine;
 pub mod error;

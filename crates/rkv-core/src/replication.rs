@@ -3,20 +3,20 @@
 //!
 //! # Histories
 //!
-//! Sequence numbers alone can't tell two servers apart. After a failover the
-//! old leader may hold writes 101 to 105 that no follower ever got, while the
-//! new leader has used the same numbers for different writes. So every history
-//! has a random ID, kept in the `HISTORY` file. A follower takes over its
-//! leader's ID, and a follower that is promoted starts a new one. A follower
-//! may continue from its last write only if the IDs match; otherwise it gets a
-//! full copy.
+//! Sequence numbers alone can't tell two servers' data apart. After a failover
+//! (a follower takes over from a lost leader), the old leader may hold writes
+//! 101 to 105 that no follower ever got, while the new leader has used the same
+//! numbers for different writes. So every history has a random ID, kept in the
+//! `HISTORY` file. A follower takes over its leader's ID, and a follower that
+//! is promoted starts a new one. A follower may continue from its last write
+//! only if the IDs match; otherwise it gets a full copy.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::snapshot::{list, segment_path, snapshot_path};
-use crate::wal::{MAGIC, frame_len, frame_seq, sync_parent_dir};
+use crate::wal::{MAGIC, record_len, record_seq, sync_parent_dir};
 
 const HISTORY_FILE: &str = "HISTORY";
 /// Exists from when a follower starts replacing its data with the leader's
@@ -149,10 +149,10 @@ impl LogReader {
     pub fn next_chunk(&mut self, upto: u64, out: &mut Vec<u8>) -> io::Result<()> {
         while self.next_seq <= upto && out.len() < CHUNK {
             let rest = &self.buf[self.start..];
-            if let Some(len) = frame_len(rest)
+            if let Some(len) = record_len(rest)
                 && rest.len() >= len
             {
-                if frame_seq(rest) != Some(self.next_seq) {
+                if record_seq(rest) != Some(self.next_seq) {
                     return Err(io::Error::other("log records are out of order"));
                 }
                 if self.next_seq >= self.from {
@@ -167,7 +167,9 @@ impl LogReader {
             self.start = 0;
             if (&self.file).take(CHUNK as u64).read_to_end(&mut self.buf)? == 0 {
                 if !self.buf.is_empty() {
-                    return Err(io::Error::other("a log segment ends mid-record"));
+                    return Err(io::Error::other(
+                        "a log file ends in the middle of a record",
+                    ));
                 }
                 self.file = open_segment(&self.dir, self.next_seq)?;
             }
@@ -186,14 +188,14 @@ fn open_segment(dir: &Path, first: u64) -> io::Result<File> {
     let mut magic = [0; MAGIC.len()];
     file.read_exact(&mut magic)?;
     if &magic != MAGIC {
-        return Err(io::Error::other("bad log segment header"));
+        return Err(io::Error::other("a log file does not start like one"));
     }
     Ok(file)
 }
 
 /// What a leader sends a follower that has just connected.
 pub enum Source {
-    /// The follower's data is a prefix of ours: just send what's missing.
+    /// The follower has our first writes, up to some point: just send the rest.
     Continue(LogReader),
     /// Send a snapshot of everything up to `seq` first. It may hold some newer
     /// writes too, but none after `until`. So the follower has no gaps once it

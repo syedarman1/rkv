@@ -6,20 +6,21 @@ use bytes::Bytes;
 
 use crate::error::{Error, MAX_KEY_LEN, Result};
 
-/// What every storage backend must be able to do.
+/// What every store must be able to do.
 ///
-/// Keys and values are `Bytes`: an immutable, reference-counted byte buffer.
-/// Cloning one bumps a counter instead of copying the data, so a GET can
-/// hand the stored value to the network layer without copying it.
+/// Keys and values are `Bytes`: a byte buffer that never changes and can have
+/// several owners. It counts them, and is freed when the last one is gone.
+/// Cloning one adds to that count instead of copying the data, so a GET can
+/// hand the stored value to the network code without copying it.
 ///
 /// Times are Unix milliseconds. Reads take `now` as an argument instead of
-/// looking at the clock, so the store is deterministic and easy to test. A
-/// key whose time has passed is invisible to reads but still takes up space
-/// until something calls `del`.
+/// looking at the clock, so the same calls always give the same answers, which
+/// makes the store easy to test. A key whose time has passed is invisible to
+/// reads but still takes up space until something calls `del`.
 pub trait Store {
     /// Read a value. Returns an owned `Bytes` (a cheap clone), not a `&[u8]`
-    /// borrowed from the map. The store lives behind a lock, and a borrow
-    /// could not outlive the lock guard; an owned handle can.
+    /// borrowed from the map. The store lives behind a lock, and a borrowed
+    /// value can't be used after unlocking; an owned one can.
     fn get(&self, key: &[u8], now: u64) -> Option<Bytes>;
 
     /// Insert or overwrite, replacing any previous expiry.
@@ -65,14 +66,15 @@ impl Entry {
     }
 }
 
-/// A plain `HashMap`, with no locking and no durability.
+/// A plain `HashMap`, with no locking, and nothing saved to disk.
 #[derive(Debug, Default)]
 pub struct MemStore {
     map: HashMap<Bytes, Entry>,
     /// Every key that has an expiry, in no particular order. A `HashMap`
-    /// can't pick a random entry cheaply, but a `Vec` can, and that is what
-    /// the expiry sampler needs. Each entry remembers its slot here, so
-    /// removal is O(1): swap with the last element and fix that one's slot.
+    /// can't pick a random entry cheaply, but a `Vec` can, and that is how
+    /// expired keys are found: by checking random ones. Each entry remembers
+    /// its slot here, so removing one is quick however many there are: swap it
+    /// with the last element and fix that one's slot.
     ttl_keys: Vec<Bytes>,
 }
 
@@ -81,7 +83,8 @@ impl MemStore {
         Self::default()
     }
 
-    /// An empty store with room for `n` keys, so loading them never rehashes.
+    /// An empty store with room for `n` keys, so the map never has to grow and
+    /// move its entries while they are loaded.
     pub fn with_capacity(n: usize) -> Self {
         Self {
             map: HashMap::with_capacity(n),
@@ -132,10 +135,12 @@ impl MemStore {
     }
 }
 
-/// Which of `n` shards a key belongs to. Not the map's own hash: that one is
-/// randomly seeded per map. CRC32 is fast and spreads similar keys well. A
+/// Which of `n` shards (maps with their own lock) a key belongs to. Not the
+/// map's own hash: that one gives different results in every map, on purpose.
+/// CRC-32 is a checksum, but it is fast and also spreads similar keys well. A
 /// client could pick keys that all land in one shard, but that only brings
-/// back single-lock speed; the map inside still uses a seeded hash.
+/// back single-lock speed; the map inside still uses its own hash, which a
+/// client can't predict.
 pub fn shard_of(key: &[u8], n: usize) -> usize {
     crc32fast::hash(key) as usize % n
 }
