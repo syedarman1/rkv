@@ -103,7 +103,7 @@ fn put_line(out: &mut BytesMut, prefix: u8, body: &[u8]) {
     out.put_slice(b"\r\n");
 }
 
-fn put_header(out: &mut BytesMut, prefix: u8, n: i64) {
+pub(crate) fn put_header(out: &mut BytesMut, prefix: u8, n: i64) {
     out.put_u8(prefix);
     // `BytesMut` implements `fmt::Write`, and writing to memory cannot fail.
     write!(out, "{n}\r\n").expect("writing to BytesMut cannot fail");
