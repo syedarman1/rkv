@@ -54,6 +54,8 @@ pub enum Frame {
 pub enum ProtocolError {
     #[error("invalid type byte '{}'", char::from(*.0).escape_default())]
     InvalidType(u8),
+    #[error("this is a web request, not a Redis command")]
+    WebRequest,
     #[error("invalid integer")]
     InvalidInteger,
     #[error("invalid bulk length")]
@@ -239,6 +241,9 @@ impl Parser {
                 // Inside an array every element must be a RESP value.
                 return Err(ProtocolError::InvalidType(prefix.unwrap_or(b'\n')));
             }
+            if is_web_request(&line) {
+                return Err(ProtocolError::WebRequest);
+            }
             return Ok(inline_command(&line));
         }
         if !had_cr {
@@ -303,6 +308,15 @@ impl Parser {
             frame = Frame::Array(items);
         }
     }
+}
+
+/// Where the browser allows it, a web page can send text to its visitor's own
+/// computer, so even to a server that only listens on 127.0.0.1. We would run
+/// each line of it as a command. The browser puts a `POST` or a `Host:` line before that text, so
+/// we hang up when we see one. Redis does the same.
+fn is_web_request(line: &[u8]) -> bool {
+    let word = line.split(|b| b.is_ascii_whitespace()).next();
+    word.is_some_and(|w| w.eq_ignore_ascii_case(b"POST") || w.eq_ignore_ascii_case(b"Host:"))
 }
 
 /// `SET k v` → `["SET", "k", "v"]`, split on whitespace. Blank lines are
@@ -465,6 +479,24 @@ mod tests {
         assert_eq!(
             parse_one(b"\r\n\n   \r\nPING\r\n"),
             Frame::Array(vec![bulk("PING")])
+        );
+    }
+
+    /// Browsers put these lines before the text a web page sends.
+    #[test]
+    fn refuses_web_requests() {
+        for line in [
+            "POST / HTTP/1.1\r\n",
+            "Host: 127.0.0.1:6380\r\n",
+            "host: x\r\n",
+        ] {
+            let input = format!("{line}\r\nSET a 1\r\n");
+            assert_eq!(parse_all(input.as_bytes()), Err(ProtocolError::WebRequest));
+        }
+        // Only as a command, not as data.
+        assert_eq!(
+            parse_one(b"SET POST Host:\r\n"),
+            Frame::Array(vec![bulk("SET"), bulk("POST"), bulk("Host:")])
         );
     }
 
