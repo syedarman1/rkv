@@ -1,9 +1,11 @@
-//! rkv-bench: load generator and latency histograms.
+//! rkv-bench: the programs that measure rkv.
 //!
-//! Empty until M1. Then it opens N client connections, drives GET/SET, and
-//! reports throughput plus p50/p99 latency from an HDR histogram.
+//! Each is its own program in `src/bin/`; `scripts/bench_*.sh` run most of them.
+//! This one only lists them.
 
 fn main() {
-    eprintln!("rkv-bench: not implemented yet (arrives in M1)");
+    eprintln!(
+        "rkv-bench: choose a program with --bin: loadgen, replication, snapshots or write-during-fsync"
+    );
     std::process::exit(2);
 }

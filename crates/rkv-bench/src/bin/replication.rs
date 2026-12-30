@@ -32,7 +32,7 @@ struct Args {
 enum What {
     /// Time from the leader's OK until a follower shows the write.
     Lag,
-    /// Time for a restarted follower to get level again.
+    /// Time for a restarted follower to catch up with the leader.
     CatchUp,
     /// The leader's write throughput with 0, 1 and 2 followers.
     Cost,
@@ -247,9 +247,9 @@ fn catch_up(runs: usize) -> anyhow::Result<()> {
         for keys in [10_000, 1_000_000] {
             for how in ["log", "full copy"] {
                 // Without snapshots the leader keeps its whole log. For the
-                // full copy, the follower's old data belongs to nobody.
-                // Only the follower's fsyncs matter here; filling the leader
-                // with `always` would take a minute.
+                // full copy, we give the follower's old data an unknown history
+                // ID. Only the follower's fsyncs matter here; filling the
+                // leader with `always` would take a minute.
                 let leader = Server::start("never", false, None)?;
                 let mut follower = Server::start("always", false, Some(&leader.addr))?;
                 let mut to = Conn::open(&leader.addr)?;

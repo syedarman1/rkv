@@ -1,8 +1,10 @@
-//! Probe: does `write()` to a file stall while another thread fsyncs it?
-//! Also measures the floor for one durable write: `write` + fsync, back to back.
+//! A small test: does `write()` to a file stall while another thread fsyncs it
+//! (waits for the file's data to be on the disk)? Also measures the least one
+//! write that survives power loss can take: `write` + fsync, back to back.
 //!
-//! This measurement drove the design of the WAL log thread (docs/DESIGN.md,
-//! M2). Run: `cargo run --release -p rkv-bench --bin write-during-fsync [dir]`
+//! This measurement is why the write-ahead log has its own thread
+//! (docs/DESIGN.md, M2).
+//! Run: `cargo run --release -p rkv-bench --bin write-during-fsync [dir]`
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -30,7 +32,7 @@ fn main() {
             .write(true)
             .truncate(true)
             .open(&path)
-            .expect("open probe file"),
+            .expect("open test file"),
     );
 
     let mut alone = Vec::with_capacity(SAMPLES);

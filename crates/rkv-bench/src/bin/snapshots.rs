@@ -95,9 +95,9 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Open `dir` in a fresh process each time, so no run inherits a warmed-up
-/// allocator. The files are in the OS page cache: this measures parsing and
-/// map building, not the disk.
+/// Open `dir` in a fresh process each time, so no run benefits from memory that
+/// an earlier one already set up. The OS still has the files in memory (its page
+/// cache): this measures parsing and map building, not the disk.
 fn time_open(name: &str, dir: &Path, args: &Args) -> anyhow::Result<()> {
     let mut times = Vec::new();
     let mut found = String::new();
