@@ -9,6 +9,11 @@ x-db: &db
   image: rkv
   pull_policy: never # it's built here, by db1
   restart: unless-stopped
+  # rkv only needs its port and /data. If someone broke into it, they couldn't
+  # change anything else or gain more rights.
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
 
 services:
   db1:
