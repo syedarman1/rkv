@@ -40,7 +40,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,9 @@ const LEADER_SILENT: Duration = Duration::from_secs(5);
 const FIRST_ANSWER: Duration = Duration::from_secs(120);
 /// Bytes a follower takes in before it waits for its disk.
 const MAX_UNSYNCED: usize = 8 << 20;
+/// Most followers a leader serves at once. Each may keep a deleted snapshot
+/// and log file open, and their disk space is only freed when it lets go.
+pub(crate) const MAX_FOLLOWERS: usize = 16;
 const RETRY: Duration = Duration::from_millis(250);
 
 /// What `INFO` reports.
@@ -70,6 +73,8 @@ pub struct Status {
     link: Mutex<Link>,
     followers: Mutex<BTreeMap<u64, Follower>>,
     next_id: AtomicU64,
+    /// Connections being served as followers, including those still copying.
+    serving: AtomicUsize,
 }
 
 /// A follower's connection to its leader.
@@ -154,6 +159,23 @@ async fn blocking<T: Send + 'static>(
 
 // ----- leader -------------------------------------------------------------
 
+/// One of the leader's `MAX_FOLLOWERS` places, free again when dropped.
+struct Place<'a>(&'a AtomicUsize);
+
+impl Place<'_> {
+    fn take(serving: &AtomicUsize) -> Option<Place<'_>> {
+        let place = Place(serving);
+        // If there was no room, dropping `place` undoes the addition.
+        (serving.fetch_add(1, Ordering::Relaxed) < MAX_FOLLOWERS).then_some(place)
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Leader: send one follower everything it is missing, then every new write,
 /// until it disconnects.
 pub async fn serve_follower(
@@ -165,6 +187,10 @@ pub async fn serve_follower(
 ) -> anyhow::Result<()> {
     let addr = socket.peer_addr()?;
     let (mut rd, mut wr) = socket.into_split();
+    let Some(_place) = Place::take(&status.serving) else {
+        wr.write_all(b"-ERR too many followers\r\n").await?;
+        bail!("refused a follower: there are {MAX_FOLLOWERS} already");
+    };
     let db = Arc::clone(&engine);
     let source = blocking(move || Ok(db.source_for(last_seq, history.as_deref())?)).await?;
     let own_history = engine.history().context("a leader has a history")?;

@@ -218,6 +218,33 @@ fn follower_copies_live_writes_and_refuses_its_own() {
     assert!(follower.run("REPLSYNC 0 -").starts_with("-ERR "));
 }
 
+/// Each follower can hold a deleted snapshot and log file open, and so keep
+/// their disk space in use. There used to be no limit on how many.
+#[test]
+fn a_leader_takes_only_so_many_followers() {
+    let dir = TempDir::new();
+    let leader = Server::start(&dir.0, ANY, None, "never");
+    leader.run("SET a 1");
+    let ask = || {
+        let mut conn = Conn::open(&leader.addr).unwrap();
+        let answer = conn.try_all(&[words("REPLSYNC 0 -")]).unwrap().remove(0);
+        (conn, answer)
+    };
+    let mut followers: Vec<_> = (0..16).map(|_| ask()).collect();
+    for (_, answer) in &followers {
+        assert!(answer.starts_with("+CONTINUE "), "{answer}");
+    }
+    assert_eq!(ask().1, "-ERR too many followers");
+
+    // One leaves, and its place is free again.
+    followers.pop();
+    let started = Instant::now();
+    while !ask().1.starts_with("+CONTINUE ") {
+        assert!(started.elapsed() < PATIENCE, "the place was never freed");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The brief's catch-up test: a follower is down while 10,000 keys are
 /// written, and ends up identical. Once from the log, once by full copy.
 #[test]
