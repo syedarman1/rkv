@@ -27,6 +27,9 @@ use crate::resp::{Frame, Parser};
 /// commands in one `read` call.
 const READ_BUF: usize = 16 * 1024;
 
+/// A connection keeps a read buffer up to this size between requests.
+const MAX_IDLE_BUF: usize = 256 * 1024;
+
 /// Send replies once this many bytes are waiting, and send values of this size
 /// straight from the store.
 const SEND_AT: usize = 256 * 1024;
@@ -122,8 +125,12 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
     let mut inbuf = BytesMut::with_capacity(READ_BUF);
     let mut outbuf = BytesMut::with_capacity(READ_BUF);
     let mut parser = Parser::new();
+    let mut inbuf_grew = false;
 
     loop {
+        // Checked before parsing, which takes requests off the front of the
+        // buffer and makes it look smaller than it is.
+        inbuf_grew |= inbuf.capacity() > MAX_IDLE_BUF;
         let mut batch = Vec::new();
         let mut protocol_error = None;
         loop {
@@ -175,6 +182,12 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
             Frame::error(format!("ERR Protocol error: {e}")).encode(&mut outbuf);
             socket.write_all(&outbuf).await?;
             return Ok(());
+        }
+        // Give the memory back after a large request, or every connection would
+        // keep the largest buffer it ever needed.
+        if inbuf_grew && inbuf.len() < READ_BUF {
+            inbuf = BytesMut::from(&inbuf[..]);
+            inbuf_grew = false;
         }
         // Make room, then read. `reserve` reuses the existing allocation
         // when it can and allocates a fresh one when parsed frames still
