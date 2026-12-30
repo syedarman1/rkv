@@ -104,9 +104,18 @@ impl Frame {
     }
 }
 
+/// Error messages quote what the client sent, which may contain line breaks. A
+/// line break would end the reply early, and the client would take the rest for
+/// its next reply. So they become spaces, as in Redis.
 fn put_line(out: &mut BytesMut, prefix: u8, body: &[u8]) {
     out.put_u8(prefix);
+    let start = out.len();
     out.extend_from_slice(body);
+    for b in &mut out[start..] {
+        if matches!(b, b'\r' | b'\n') {
+            *b = b' ';
+        }
+    }
     out.put_slice(b"\r\n");
 }
 
@@ -533,6 +542,20 @@ mod tests {
         };
         // The payload starts 4 bytes into the original buffer: no copy made.
         assert_eq!(data.as_ptr(), start.wrapping_add(4));
+    }
+
+    /// Error replies quote what the client sent. A line break in there would
+    /// end the reply, and the rest would pass for the next one.
+    #[test]
+    fn an_error_is_always_one_line() {
+        for frame in [
+            Frame::error("ERR unknown command 'a\r\n$4\r\nfake\r\n'"),
+            Frame::Simple("a\r\n$4\r\nfake\r\n".into()),
+        ] {
+            let mut out = BytesMut::new();
+            frame.encode(&mut out);
+            assert_eq!(parse_all(&out).unwrap().len(), 1, "{out:?}");
+        }
     }
 
     #[test]
