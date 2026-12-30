@@ -265,6 +265,16 @@ fn restarted_follower_catches_up_on_10k_keys() {
             if full_copy { 0..10_000 } else { 9_900..10_000 },
             "v",
         ));
+        if full_copy {
+            // Until a snapshot has replaced the first log file, the leader can
+            // still send everything from its log, and no copy is needed.
+            let first_log = a.0.join(format!("wal-{:020}.log", 1));
+            let started = Instant::now();
+            while first_log.exists() {
+                assert!(started.elapsed() < PATIENCE, "the log was never deleted");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let follower = Server::start(&b.0, ANY, Some(&leader.addr), "never");
         follower.catch_up(&leader);
         assert_eq!(leader.run("DBSIZE"), ":10000");
