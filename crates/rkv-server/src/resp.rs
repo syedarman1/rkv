@@ -1,13 +1,14 @@
-//! RESP2 (REdis Serialization Protocol v2): frame type, incremental parser and
-//! serializer.
+//! RESP2, version 2 of the Redis protocol: the values it is made of (frames),
+//! and the code to read and write them.
 //!
-//! Wire format, one type per leading byte, every line ending in `\r\n`:
+//! The first byte says what kind of value follows, and every line ends in
+//! `\r\n`:
 //!
 //! ```text
 //! +OK\r\n                  simple string
 //! -ERR bad\r\n             error
 //! :42\r\n                  integer
-//! $5\r\nhello\r\n          bulk string (length-prefixed, binary-safe)
+//! $5\r\nhello\r\n          bulk string (its length comes first, so it can hold any bytes)
 //! $-1\r\n                  null bulk string
 //! *2\r\n$3\r\nGET\r\n$1\r\nk\r\n   array (here: the command GET k)
 //! *-1\r\n                  null array
@@ -32,11 +33,12 @@ pub const MAX_ARRAY_LEN: usize = 1024 * 1024;
 /// each of which costs us far more than the few bytes it was sent as, or of
 /// many large ones, and never finish it.
 const MAX_REQUEST_MEMORY: usize = MAX_BULK_LEN + (1 << 20);
-/// Deepest array nesting. Commands are depth 1; this stops a client from
-/// making us build an unbounded stack.
+/// How deep arrays may be nested. Commands are 1 deep; this stops a client from
+/// nesting them without end and using up our memory.
 pub const MAX_DEPTH: usize = 32;
-/// We never pre-allocate more than this many slots for an announced array, so
-/// `*2147483647\r\n` cannot make us allocate gigabytes before any data arrives.
+/// We never reserve memory for more than this many elements of an announced
+/// array, so a short header can't make us set aside a lot of it before any data
+/// arrives.
 const MAX_PREALLOC: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +85,7 @@ impl Frame {
         Frame::Error(Bytes::from(msg.into()))
     }
 
-    /// Append this frame's wire encoding to `out`.
+    /// Append this frame to `out`, as the bytes to send.
     pub fn encode(&self, out: &mut BytesMut) {
         match self {
             Frame::Simple(s) => put_line(out, b'+', s),
@@ -127,24 +129,25 @@ pub(crate) fn put_header(out: &mut BytesMut, prefix: u8, n: i64) {
     write!(out, "{n}\r\n").expect("writing to BytesMut cannot fail");
 }
 
-/// Incremental RESP parser: a state machine you can feed partial input.
+/// RESP parser that can be given its input piece by piece.
 ///
-/// TCP is a byte stream, not a message stream. One `read()` can return half a
-/// command, or three and a half commands. The parser consumes complete tokens
-/// (a header line or a bulk payload) from the front of the buffer as soon as
-/// they arrive and remembers where it is in between calls:
+/// TCP delivers bytes, not messages. One `read()` can return half a command, or
+/// three and a half commands. The parser takes each complete piece (a header
+/// line, or the contents of a bulk string) off the front of the buffer as soon
+/// as it has arrived, and remembers where it is in between calls:
 ///
 /// - `stack`: arrays still being filled, innermost last, each with the number
 ///   of elements it still needs;
-/// - `bulk_len`: set after a `$n` header while we wait for the n-byte payload;
+/// - `bulk_len`: set after a `$n` header while we wait for the n bytes it announced;
 /// - `scanned`: how much of an unfinished line we already searched for `\n`;
 /// - `used`: how much memory the unfinished request takes.
 ///
-/// Each input byte is examined once, so parsing is O(n) however the input is
-/// chunked. (The simpler alternative, re-parsing the whole buffer from the
-/// start on every read, is O(n²) for a large array arriving in small pieces.)
+/// Each input byte is looked at once, however the input is split up. (It would
+/// be simpler to start again from the front of the buffer on every read. But for
+/// a large array arriving in small pieces, twice the size would then take four
+/// times as long.)
 ///
-/// After an `Err` the parser's state is unspecified; the caller should close
+/// After an `Err` the parser can't be used any more; the caller should close
 /// the connection, which is what Redis does.
 #[derive(Debug, Default)]
 pub struct Parser {
@@ -165,7 +168,8 @@ impl Parser {
     /// unfinished frame may already have been consumed from `buf`; the parser
     /// keeps them in its own state.
     ///
-    /// Bulk payloads come out as `Bytes` that share `buf`'s memory (no copy).
+    /// The contents of bulk strings come out as `Bytes` that share `buf`'s
+    /// memory (no copy).
     pub fn parse(&mut self, buf: &mut BytesMut) -> Result<Option<Frame>, ProtocolError> {
         loop {
             let frame = if let Some(len) = self.bulk_len {
@@ -185,7 +189,7 @@ impl Parser {
                 };
                 match self.parse_line(line, had_cr)? {
                     Some(frame) => frame,
-                    None => continue, // header consumed, keep going
+                    None => continue, // it was a header, keep going
                 }
             };
             self.take_memory(size_of::<Frame>())?;
@@ -262,8 +266,8 @@ impl Parser {
                     return Err(ProtocolError::InvalidBulkLength);
                 }
                 n => {
-                    // Counted now, so that we never wait for a payload that
-                    // we would refuse.
+                    // Counted now, so that we never wait for contents that we
+                    // would refuse.
                     self.take_memory(n as usize)?;
                     self.bulk_len = Some(n as usize);
                     return Ok(None);
@@ -312,8 +316,8 @@ impl Parser {
 
 /// Where the browser allows it, a web page can send text to its visitor's own
 /// computer, so even to a server that only listens on 127.0.0.1. We would run
-/// each line of it as a command. The browser puts a `POST` or a `Host:` line before that text, so
-/// we hang up when we see one. Redis does the same.
+/// each line of it as a command. The browser puts a `POST` or a `Host:` line
+/// before that text, so we hang up when we see one. Redis does the same.
 fn is_web_request(line: &[u8]) -> bool {
     let word = line.split(|b| b.is_ascii_whitespace()).next();
     word.is_some_and(|w| w.eq_ignore_ascii_case(b"POST") || w.eq_ignore_ascii_case(b"Host:"))
@@ -331,7 +335,7 @@ fn inline_command(line: &Bytes) -> Option<Frame> {
     (!args.is_empty()).then_some(Frame::Array(args))
 }
 
-/// Strict decimal: optional `-`, then 1-19 digits, no spaces or `+`.
+/// A whole number: optional `-`, then 1-19 digits, no spaces or `+`.
 pub(crate) fn parse_int(s: &[u8]) -> Result<i64, ProtocolError> {
     let (neg, digits) = match s.split_first() {
         Some((b'-', rest)) => (true, rest),

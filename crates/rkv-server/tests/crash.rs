@@ -8,14 +8,14 @@
 //!    server snapshots after every few KB of log, so kills land before,
 //!    during and after snapshots.
 //!    Each client records the number of its last *acknowledged* op.
-//! 3. After a random delay, SIGKILL the server. No shutdown hook runs, and
-//!    no buffers are flushed.
+//! 3. After a random delay, kill the server with SIGKILL. It gets no chance to
+//!    clean up or to write out what it still has in memory.
 //! 4. Restart on the same data dir and read every key.
 //! 5. For each client, the recovered keys must equal the state after its
 //!    last acknowledged op, or after one more op (a write the server may
-//!    have logged but never got to acknowledge). Anything else, such as a
-//!    lost ack, a resurrected delete, a wrong expiry or a phantom key, fails
-//!    the test.
+//!    have logged but never got to acknowledge). Anything else fails the test:
+//!    an acknowledged write that is gone, a deleted key that is back, a wrong
+//!    expiry, or a key nobody wrote.
 //!
 //! Settings (env):
 //!   CRASH_RUNS   number of kill/restart cycles (default 10; RESULTS.md uses 200)

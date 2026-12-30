@@ -1,4 +1,5 @@
-//! Leader/follower replication over the normal client port.
+//! Replication: one server, the leader, takes the writes, and followers copy
+//! them. It uses the same port as normal clients.
 //!
 //! # Protocol
 //!
@@ -11,7 +12,7 @@
 //! The leader answers with one line, and the connection stops being RESP:
 //!
 //! ```text
-//! +CONTINUE <history>                  you have a prefix of my data
+//! +CONTINUE <history>                  your data is right as far as it goes
 //! +FULLSYNC <history> <seq> <until> <bytes>
 //!                                      then a snapshot file of that many bytes
 //! ```
@@ -20,10 +21,11 @@
 //! follower has no gaps, and may be promoted, once it has the log up to there.
 //!
 //! After that the leader sends messages, and the follower keeps reporting the
-//! number of the last write it has made durable:
+//! number of the last write it has made durable (safe on disk, or as safe as its
+//! `--fsync` promises):
 //!
 //! ```text
-//! message = leader_seq:u64 len:u32 records      (little-endian)
+//! message = leader_seq:u64 len:u32 records      (numbers: lowest byte first)
 //! ack     = seq:u64
 //! ```
 //!
@@ -32,7 +34,7 @@
 //! notices a dead leader, and learns the leader's position.
 //!
 //! Replication is asynchronous: a leader answers its clients without waiting
-//! for followers. If its machine is lost for good, so are the writes that had
+//! for its followers. If its machine is lost for good, so are the writes that had
 //! not reached a follower yet.
 
 use std::collections::BTreeMap;
@@ -150,7 +152,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Run file I/O off the async threads, so it can't stall other connections.
+/// Read and write files on a separate thread. A slow disk would otherwise hold
+/// up all the connections that share a thread with this one.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
@@ -381,7 +384,7 @@ async fn read_message(
     records.clear();
     while records.len() < len {
         let left = len - records.len();
-        // Not all at once: a bogus length shouldn't allocate gigabytes.
+        // Not all at once: a wrong length shouldn't make us reserve gigabytes.
         records.reserve(left.min(256 * 1024));
         let mut part = (&mut *rd).take(left as u64);
         let got = timeout(LEADER_SILENT, part.read_buf(records))

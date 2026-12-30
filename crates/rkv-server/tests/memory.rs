@@ -111,7 +111,7 @@ fn unread_replies_do_not_pile_up() {
 /// Connections used to keep the largest buffer they ever needed.
 ///
 /// Looks at how much 30 more idle clients add, because the server and the
-/// system's allocator keep some memory whatever the number of clients.
+/// system's memory management keep some whatever the number of clients.
 ///
 /// Only on Linux: macOS keeps all freed memory cached in the process, so there
 /// this can't tell a buffer in use from one given back.
