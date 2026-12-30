@@ -31,7 +31,7 @@ jobs:
 
   test:
     # Linux and macOS both, since benchmarks are measured on both and fsync
-    # behaves differently on each (matters from M2 on).
+    # (forcing data onto the disk) behaves differently on each.
     strategy:
       fail-fast: false
       matrix:

@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::command::Command;
 use crate::resp::Frame;
 
-/// One connection's pipelined requests. `Err` holds the error reply for a
-/// request that didn't parse as a command.
+/// The requests one connection has sent so far without waiting for replies.
+/// `Err` holds the error reply for a request that isn't a valid command.
 pub type Requests = Vec<Result<Command, Frame>>;
 
 /// The replies, and the last sequence number written, if any.

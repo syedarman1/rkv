@@ -22,11 +22,13 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:6380")]
     addr: String,
 
-    /// Directory for the write-ahead log and snapshots.
+    /// Directory for the data: the write-ahead log (the file every change goes
+    /// to first) and snapshots (copies of the whole database).
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
 
-    /// When to fsync the WAL before acknowledging a write.
+    /// When to force the log onto the disk (fsync) before telling a client that
+    /// its write succeeded.
     #[arg(long, value_enum, default_value_t = Fsync::Always)]
     fsync: Fsync,
 
@@ -39,7 +41,7 @@ struct Args {
     #[arg(long, default_value_t = 64 << 20)]
     snapshot_log_bytes: u64,
 
-    /// Number of independently locked parts the keys are split into.
+    /// Number of parts (shards) the keys are split into, each with its own lock.
     #[arg(long, default_value_t = rkv_core::DEFAULT_SHARDS)]
     shards: usize,
 
@@ -61,17 +63,19 @@ struct Args {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Fsync {
-    /// Every acknowledged write is on disk; concurrent writes share fsyncs.
+    /// Every acknowledged write is on disk. Writes that arrive together share
+    /// one fsync.
     Always,
     /// Like always, but wait up to the interval to group more writes.
     Batch,
-    /// Leave flushing to the OS: survives a process crash, not a power loss.
+    /// Let the OS decide when to write to disk: survives a crash of rkv, not a
+    /// power loss.
     Never,
 }
 
 // `anyhow::Result` is for applications: any error converts into it with `?`,
-// and `.context(...)` adds a message. Libraries use typed `thiserror` enums
-// instead, so callers can match on the variants.
+// and `.context(...)` adds a message. Our library uses `thiserror` enums
+// instead, so its callers can tell the errors apart.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -94,8 +98,12 @@ async fn main() -> anyhow::Result<()> {
         shards: args.shards,
         follower: args.follower_of.is_some(),
     };
-    let (engine, stats) = Engine::open(&args.data_dir, options)
-        .with_context(|| format!("opening data dir {}", args.data_dir.display()))?;
+    let (engine, stats) = Engine::open(&args.data_dir, options).with_context(|| {
+        format!(
+            "could not open the data directory {}",
+            args.data_dir.display()
+        )
+    })?;
     tracing::info!(
         snapshot_keys = stats.snapshot_keys,
         log_records = stats.records,
@@ -104,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
         torn_bytes_discarded = stats.discarded_bytes,
         elapsed_ms = stats.elapsed.as_secs_f64() * 1000.0,
         ?policy,
-        "recovered"
+        "loaded the data from disk"
     );
     let engine = Arc::new(engine);
 
@@ -119,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(&args.addr)
         .await
-        .with_context(|| format!("binding {}", args.addr))?;
+        .with_context(|| format!("could not listen on {}", args.addr))?;
     let addr = listener.local_addr()?;
     if !only_this_machine(addr.ip()) {
         tracing::warn!(

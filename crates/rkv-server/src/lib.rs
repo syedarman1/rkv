@@ -23,8 +23,8 @@ use crate::executor::Executor;
 use crate::replication::Status;
 use crate::resp::{Frame, Parser};
 
-/// Read buffer size per connection. Large enough for a deep pipeline of small
-/// commands in one `read` call.
+/// Read buffer size per connection. Large enough to take in many small
+/// commands with one `read` call.
 const READ_BUF: usize = 16 * 1024;
 
 /// A connection keeps a read buffer up to this size between requests.
@@ -58,9 +58,9 @@ pub async fn serve(
     info!(addr = %listener.local_addr()?, "listening");
     loop {
         // One client's trouble must not stop the server. `accept` can fail
-        // because that client is already gone, or because we are out of file
-        // descriptors. The pause gives other connections time to close, and
-        // keeps us from spinning until they do.
+        // because that client is already gone, or because the OS won't let us
+        // open more files and connections. The pause gives other connections
+        // time to close, and keeps us from retrying nonstop until they do.
         let (socket, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
@@ -69,9 +69,9 @@ pub async fn serve(
                 continue;
             }
         };
-        // Small request/response traffic: send each reply right away instead
-        // of letting Nagle's algorithm hold it back to batch with later ones.
-        // On macOS this fails if the client has already hung up.
+        // Send each reply right away. Otherwise the OS may hold a small one back
+        // to send it together with later ones (Nagle's algorithm).
+        // On macOS, asking for that fails if the client has already hung up.
         if let Err(e) = socket.set_nodelay(true) {
             debug!(%peer, error = %e, "client left before it was served");
             continue;
@@ -117,10 +117,11 @@ pub fn connection_limit(wanted: usize) -> std::io::Result<usize> {
 /// Serve one client until it disconnects.
 ///
 /// Loop: run every complete request already in the read buffer, wait once
-/// for all of that batch's writes to be durable, send all the replies (with
-/// one `write_all`, unless they are large), then read more. A client
-/// pipelining 16 SETs gets one durability wait and one write syscall, not 16
-/// of each.
+/// for all of that batch's writes to be durable (safe on disk, or as safe as
+/// `--fsync` promises), send all the replies (with one `write_all`, unless they
+/// are large), then read more. A client that sends 16 SETs without waiting for
+/// replies (pipelining) costs one such wait and one call to the OS to send, not
+/// 16 of each.
 async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> anyhow::Result<()> {
     let mut inbuf = BytesMut::with_capacity(READ_BUF);
     let mut outbuf = BytesMut::with_capacity(READ_BUF);
@@ -176,9 +177,8 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
 
         send(&mut socket, &mut outbuf, unsent).await?;
         if let Some(e) = protocol_error {
-            // Like Redis: report the protocol error, then hang up. We cannot
-            // resynchronise with a client whose byte stream we no longer
-            // understand.
+            // Like Redis: report the protocol error, then hang up. After bytes
+            // we don't understand, we can't tell where the next command starts.
             Frame::error(format!("ERR Protocol error: {e}")).encode(&mut outbuf);
             socket.write_all(&outbuf).await?;
             return Ok(());
@@ -189,12 +189,11 @@ async fn handle(mut socket: TcpStream, executor: &Executor, status: &Status) -> 
             inbuf = BytesMut::from(&inbuf[..]);
             inbuf_grew = false;
         }
-        // Make room, then read. `reserve` reuses the existing allocation
-        // when it can and allocates a fresh one when parsed frames still
-        // point into the old one.
+        // Make room, then read. `reserve` reuses the memory we have when it can,
+        // and gets new memory when parsed commands still point into the old.
         inbuf.reserve(READ_BUF);
         if socket.read_buf(&mut inbuf).await? == 0 {
-            return Ok(()); // EOF: the client closed the connection.
+            return Ok(()); // the client closed the connection
         }
     }
 }

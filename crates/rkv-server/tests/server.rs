@@ -116,8 +116,8 @@ async fn pipelined_commands_get_replies_in_order() {
         let v = format!("v{i}");
         want.extend(format!("${}\r\n{v}\r\n", v.len()).into_bytes());
     }
-    // Write and read concurrently, so neither side's socket buffer fills
-    // up and blocks the other.
+    // Write and read at the same time. Otherwise the OS's buffers could fill
+    // up, and each side would wait for the other.
     let (mut rd, mut wr) = c.split();
     let mut got = vec![0u8; want.len()];
     let (w, r) = tokio::join!(wr.write_all(&batch), rd.read_exact(&mut got));
@@ -237,7 +237,8 @@ impl Drop for Process {
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Running out of file descriptors used to stop the server too.
+/// The OS limits how many files and connections a process may have open (its
+/// file descriptors). Running out used to stop the server too.
 #[tokio::test]
 async fn survives_running_out_of_file_descriptors() {
     let server = Process::start("fds", 40, &[]);

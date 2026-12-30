@@ -82,7 +82,7 @@ impl Server {
         command
             .args(["--addr", addr, "--fsync", fsync, "--data-dir"])
             .arg(dir)
-            // Tiny, so that log segments disappear all the time.
+            // Tiny, so that old log files are deleted all the time.
             .args(["--snapshot-log-bytes", "20000"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -245,8 +245,8 @@ fn a_leader_takes_only_so_many_followers() {
     }
 }
 
-/// The brief's catch-up test: a follower is down while 10,000 keys are
-/// written, and ends up identical. Once from the log, once by full copy.
+/// A follower is down while 10,000 keys are written, and ends up identical.
+/// Once from the log, once by full copy.
 #[test]
 fn restarted_follower_catches_up_on_10k_keys() {
     for full_copy in [false, true] {

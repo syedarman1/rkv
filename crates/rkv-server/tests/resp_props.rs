@@ -11,8 +11,8 @@ use rkv_server::resp::{Frame, Parser};
 
 /// Any frame, up to 4 levels of nesting.
 fn arb_frame() -> impl Strategy<Value = Frame> {
-    // Simple strings and errors cannot contain CR or LF (bulk strings exist
-    // for binary data), so generate their bodies without them.
+    // Simple strings and errors can't contain line breaks (bulk strings exist
+    // for that), so generate them without.
     let line = "[^\r\n]{0,16}".prop_map(Bytes::from);
     let leaf = prop_oneof![
         line.clone().prop_map(Frame::Simple),
@@ -72,7 +72,7 @@ proptest! {
         prop_assert_eq!(parse_in_chunks(&encoded, &chunk_sizes), frames);
     }
 
-    /// Garbage input may be rejected, but must never panic or loop forever.
+    /// Random input may be rejected, but must never crash us or loop forever.
     #[test]
     fn arbitrary_bytes_never_panic(input in vec(any::<u8>(), 0..512)) {
         let mut parser = Parser::new();
