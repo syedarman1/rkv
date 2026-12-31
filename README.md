@@ -138,6 +138,7 @@ all of them):
 ## Tests and benchmarks
 
 ```sh
+scripts/install-hooks.sh               # reject commits that are not the owner's
 cargo test --workspace
 scripts/check_cluster.sh               # the Docker cluster, including a failover
 CRASH_RUNS=200 cargo test --release -p rkv-server --test crash -- --nocapture
